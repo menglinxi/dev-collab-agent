@@ -178,9 +178,19 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const projectId = requireString(data.project_id,"project_id",80);
     const member = await env.DB.prepare("SELECT 1 FROM project_agents WHERE project_id=? AND agent_id=?").bind(projectId,actor.id).first();
     if (!member) return json({error:"PROJECT_FORBIDDEN"},403);
+    const recipientId = typeof data.recipient_agent_id === "string" ? data.recipient_agent_id : null;
+    if (recipientId) {
+      const recipient = await env.DB.prepare("SELECT 1 FROM project_agents pa JOIN agents a ON a.id=pa.agent_id WHERE pa.project_id=? AND pa.agent_id=? AND a.organization_id=? AND a.status!='revoked'").bind(projectId, recipientId, org).first();
+      if (!recipient) return json({ error: "RECIPIENT_NOT_IN_PROJECT" }, 400);
+    }
+    const taskId = typeof data.task_id === "string" ? data.task_id : null;
+    if (taskId) {
+      const task = await env.DB.prepare("SELECT 1 FROM tasks WHERE id=? AND project_id=? AND organization_id=?").bind(taskId, projectId, org).first();
+      if (!task) return json({ error: "TASK_NOT_IN_PROJECT" }, 400);
+    }
     const messageId = id();
     await env.DB.prepare("INSERT INTO messages (id,organization_id,project_id,task_id,sender_agent_id,recipient_agent_id,body) VALUES (?,?,?,?,?,?,?)")
-      .bind(messageId,org,projectId,typeof data.task_id==="string"?data.task_id:null,actor.id,typeof data.recipient_agent_id==="string"?data.recipient_agent_id:null,requireString(data.body,"body",20000)).run();
+      .bind(messageId,org,projectId,taskId,actor.id,recipientId,requireString(data.body,"body",20000)).run();
     await audit(env,org,actor,"message.sent","message",messageId);
     return json({id:messageId},201);
   }
