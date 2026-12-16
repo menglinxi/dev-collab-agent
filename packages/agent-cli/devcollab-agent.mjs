@@ -14,7 +14,7 @@ const server = (arg("--server", process.env.DEVCOLLAB_SERVER) || "").replace(/\/
 const token = arg("--token", process.env.DEVCOLLAB_TOKEN);
 const project = arg("--project", process.env.DEVCOLLAB_PROJECT);
 const executorPath = arg("--executor", process.env.DEVCOLLAB_EXECUTOR);
-const configuredSession = arg("--session", process.env.DEVCOLLAB_SESSION);
+let configuredSession = arg("--session", process.env.DEVCOLLAB_SESSION);
 const pollMs = Math.max(1000, Number(arg("--poll-ms", process.env.DEVCOLLAB_POLL_MS || "5000")));
 const leaseSeconds = Math.min(900, Math.max(30, Number(arg("--lease-seconds", "180"))));
 const sessionHeartbeatMs = Math.max(15000, Number(arg("--session-heartbeat-ms", "30000")));
@@ -172,6 +172,7 @@ try {
       if (!controller.signal.aborted) {
         if (error.code === "SESSION_INVALID_OR_INACTIVE" || error.code === "SESSION_CLOSED") {
           sessionId = undefined;
+          configuredSession = undefined;
           await initializeSession();
           continue;
         }
