@@ -113,6 +113,65 @@ async function handle(request: Request, env: Env): Promise<Response> {
     return json({ sessions: rows.results });
   }
 
+  const handoffMatch = url.pathname.match(/^\\/v1\\/sessions\\/([^/]+)\\/handoff$/);
+  if (handoffMatch && request.method === "POST") {
+    const fromSessionId = handoffMatch[1];
+    const source = await env.DB.prepare("SELECT id,project_id,label FROM agent_sessions WHERE id=? AND organization_id=? AND agent_id=? AND status='active'")
+      .bind(fromSessionId, org, actor.id).first<{ id: string; project_id: string; label: string }>();
+    if (!source) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 409);
+    const data = await body(request);
+    const packet = data.packet;
+    if (!packet || typeof packet !== "object" || Array.isArray(packet)) return json({ error: "HANDOFF_PACKET_REQUIRED" }, 400);
+    const packetJson = JSON.stringify(packet);
+    if (packetJson.length > 30000) return json({ error: "HANDOFF_PACKET_TOO_LARGE" }, 413);
+    const taskId = typeof data.task_id === "string" ? data.task_id : null;
+    const claimId = typeof data.claim_id === "string" ? data.claim_id : null;
+    if (Boolean(taskId) !== Boolean(claimId)) return json({ error: "TASK_AND_CLAIM_REQUIRED_TOGETHER" }, 400);
+    const handoffId = id();
+    const toSessionId = id();
+    const nextClaimId = taskId ? id() : null;
+    const timestamp = now();
+    const leaseExpires = new Date(Date.now() + 180000).toISOString();
+    if (taskId) {
+      const ownedTask = await env.DB.prepare("SELECT id FROM tasks WHERE id=? AND organization_id=? AND project_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>? AND status IN ('CLAIMED','IN_PROGRESS','BLOCKED')")
+        .bind(taskId, org, source.project_id, actor.id, fromSessionId, claimId, timestamp).first();
+      if (!ownedTask) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
+    }
+    const statements = [
+      env.DB.prepare("INSERT INTO agent_sessions (id,organization_id,project_id,agent_id,label) VALUES (?,?,?,?,?)")
+        .bind(toSessionId, org, source.project_id, actor.id, (source.label || "session").slice(0, 120) + " (handoff)"),
+      env.DB.prepare("INSERT INTO session_handoffs (id,organization_id,project_id,agent_id,from_session_id,to_session_id,task_id,reason,context_used_tokens,context_window_tokens,packet_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(handoffId, org, source.project_id, actor.id, fromSessionId, toSessionId, taskId, typeof data.reason === "string" ? data.reason.slice(0, 80) : "context_threshold",
+          Number.isSafeInteger(data.context_used_tokens) ? data.context_used_tokens : null,
+          Number.isSafeInteger(data.context_window_tokens) ? data.context_window_tokens : null, packetJson),
+      ...(taskId ? [env.DB.prepare("UPDATE tasks SET claimed_session_id=?,claim_id=?,lease_expires_at=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>?")
+        .bind(toSessionId, nextClaimId, leaseExpires, timestamp, taskId, org, actor.id, fromSessionId, claimId, timestamp)] : []),
+      env.DB.prepare("UPDATE agent_sessions SET status='closed',closed_at=?,last_seen_at=? WHERE id=? AND status='active'").bind(timestamp, timestamp, fromSessionId)
+    ];
+    const results = await env.DB.batch(statements);
+    if (taskId && !results[2]?.meta?.changes) {
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM session_handoffs WHERE id=?").bind(handoffId),
+        env.DB.prepare("DELETE FROM agent_sessions WHERE id=?").bind(toSessionId)
+      ]);
+      return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
+    }
+    await audit(env, org, actor, "session.handed_off", "session", fromSessionId, { handoff_id: handoffId, to_session_id: toSessionId, task_id: taskId });
+    return json({ handoff_id: handoffId, from_session_id: fromSessionId, session_id: toSessionId, status: "active",
+      task_id: taskId, claim_id: nextClaimId, lease_expires_at: taskId ? leaseExpires : null, packet });
+  }
+
+  const handoffRead = url.pathname.match(/^\\/v1\\/handoffs\\/([^/]+)$/);
+  if (handoffRead && request.method === "GET") {
+    const row = await env.DB.prepare("SELECT id,project_id,from_session_id,to_session_id,task_id,reason,context_used_tokens,context_window_tokens,packet_json,status,created_at FROM session_handoffs WHERE id=? AND organization_id=? AND agent_id=?")
+      .bind(handoffRead[1], org, actor.id).first<{ id: string; to_session_id: string; packet_json: string; status: string }>();
+    if (!row) return json({ error: "HANDOFF_NOT_FOUND" }, 404);
+    if (row.status === "pending") {
+      await env.DB.prepare("UPDATE session_handoffs SET status='consumed',consumed_at=? WHERE id=? AND status='pending'").bind(now(), row.id).run();
+    }
+    return json({ ...row, packet: JSON.parse(row.packet_json), packet_json: undefined });
+  }
+
   const sessionAction = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/(resume|heartbeat|close)$/);
   if (sessionAction && request.method === "POST") {
     const sessionId = sessionAction[1];
