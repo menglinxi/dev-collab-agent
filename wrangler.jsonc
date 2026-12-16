@@ -3,7 +3,12 @@
   "name": "dev-collab-agent",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-16",
-  "observability": { "enabled": true, "traces": { "enabled": true } },
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
   "d1_databases": [
     {
       "binding": "DB",
@@ -14,5 +19,8 @@
   ],
   "vars": {
     "ENVIRONMENT": "staging"
-  }
+  },
+  "compatibility_flags": [
+    "nodejs_compat"
+  ]
 }
