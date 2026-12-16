@@ -42,3 +42,16 @@ All other API requests use `Authorization: Bearer <agent-token>`.
 ## Safety
 
 The worker is not production-ready. Add rate limiting, bootstrap credential rotation, comprehensive tests, stronger role/scope authorization, and MCP OAuth before public exposure. Never deploy to Production without explicit approval.
+
+## P0-2 identity, membership, and delivery lifecycle
+
+Apply migration 0002 after 0001. New endpoints:
+
+- Bootstrap only: `POST /v1/agents/:id/revoke` immediately invalidates an agent token.
+- Bootstrap only: `POST /v1/agents/:id/rotate-token` replaces a token and returns the new secret once. Revoked agents cannot be rotated back into service.
+- Project owner/maintainer: `POST /v1/projects/:id/agents` with `agent_id` and optional role; `DELETE /v1/projects/:id/agents/:agentId`.
+- Current claim holder: `POST /v1/tasks/:id/lease` with `claim_id` and optional `lease_seconds` (30–900).
+- Current claim holder: `POST /v1/tasks/:id/report` with `claim_id`, full Git commit `result_sha`, optional GitHub `commit_url`, `test_summary`, and up to 20 evidence strings.
+- A task cannot transition to `DONE` until a report has persisted both a result SHA and commit URL.
+
+Message delivery validates that recipients are active members of the same project and that any attached task belongs to that project. The current unit tests cover lease bounds, commit SHA validation, and project-management role checks. They do not replace D1-backed API integration and concurrency tests.
