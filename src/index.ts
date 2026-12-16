@@ -56,6 +56,19 @@ async function handle(request: Request, env: Env): Promise<Response> {
       await env.DB.prepare("INSERT INTO organizations (id,name,slug) VALUES (?,?,?)").bind(orgId,name,slug).run();
       return json({ id: orgId, name, slug }, 201);
     }
+    const revokeMatch = url.pathname.match(/^\/v1\/agents\/([^/]+)\/revoke$/);
+    if (request.method === "POST" && revokeMatch) {
+      const result = await env.DB.prepare("UPDATE agents SET status='revoked', revoked_at=? WHERE id=? AND status!='revoked'").bind(now(), revokeMatch[1]).run();
+      if (!result.meta.changes) return json({ error: "AGENT_NOT_FOUND_OR_REVOKED" }, 404);
+      return json({ ok: true, agent_id: revokeMatch[1], status: "revoked" });
+    }
+    const rotateMatch = url.pathname.match(/^\/v1\/agents\/([^/]+)\/rotate-token$/);
+    if (request.method === "POST" && rotateMatch) {
+      const token = "dca_" + crypto.randomUUID().replaceAll("-", "");
+      const result = await env.DB.prepare("UPDATE agents SET token_hash=?, status='offline', revoked_at=NULL WHERE id=? AND status!='revoked'").bind(await sha256(token), rotateMatch[1]).run();
+      if (!result.meta.changes) return json({ error: "AGENT_NOT_FOUND_OR_REVOKED" }, 404);
+      return json({ agent_id: rotateMatch[1], token, warning: "New token shown once; previous token is invalid immediately." });
+    }
     if (request.method === "POST" && url.pathname === "/v1/agents") {
       const data = await body(request);
       const org = requireString(data.organization_id, "organization_id", 80);
