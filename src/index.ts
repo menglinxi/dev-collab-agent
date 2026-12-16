@@ -278,7 +278,7 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
       if (new URL(request.url).pathname === "/mcp") {
-        const token = request.headers.get("authorization")?.replace(/^Bearer\\s+/i, "");
+        const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
         if (!token || !(await authenticate(request, env))) return json({ error: "UNAUTHORIZED" }, 401);
         const mcpHandler = createAgentMcpHandler(async (method, path, payload) => {
           const headers = new Headers({ authorization: "Bearer " + token });
