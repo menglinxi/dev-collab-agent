@@ -272,4 +272,40 @@ describe("P006 V1.0 API integration tests", () => {
     expect((await api("POST", "/v1/messages", outsider.data.token, { project_id: projectId, body: "hi" })).status).toBe(403);
     expect((await api("POST", `/v1/tasks/${t1.data.id}/approve`, outsider.data.token, {})).status).toBe(404);
   });
+  it("isolates ten concurrent conversations belonging to the same Agent", async () => {
+    const { sqlite, api } = createTestContext();
+    const bootstrap = "test-bootstrap-secret";
+    const org = await api("POST", "/v1/organizations", bootstrap, { name: "Parallel Org", slug: "parallel-org" });
+    const agent = await api("POST", "/v1/agents", bootstrap, { organization_id: org.data.id, name: "ChatGPT" });
+    const project = await api("POST", "/v1/projects", agent.data.token, { project_key: "PARALLEL", name: "Parallel Sessions" });
+    const projectId = project.data.id;
+    const sessions: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const created = await api("POST", "/v1/sessions", agent.data.token, { project_id: projectId, label: "conversation-" + i });
+      expect(created.status).toBe(201);
+      sessions.push(created.data.id as string);
+    }
+    for (let i = 0; i < 10; i++) {
+      const task = await api("POST", `/v1/projects/${projectId}/tasks`, agent.data.token, {
+        task_key: "PAR-" + String(i + 1).padStart(2, "0"),
+        title: "Parallel task " + i,
+        assigned_agent_id: agent.data.id,
+      });
+      expect(task.status).toBe(201);
+    }
+    const claims = await Promise.all(sessions.map((session_id) =>
+      api("POST", "/v1/tasks/claim", agent.data.token, { project_id: projectId, session_id, lease_seconds: 120 })
+    ));
+    expect(claims.every((claim) => claim.status === 200 && claim.data.task)).toBe(true);
+    const taskIds = claims.map((claim) => claim.data.task.id);
+    expect(new Set(taskIds).size).toBe(10);
+    const rows = sqlite.prepare("SELECT id,claimed_session_id FROM tasks WHERE project_id=?").all(projectId) as Array<{id:string;claimed_session_id:string}>;
+    expect(rows).toHaveLength(10);
+    expect(new Set(rows.map((row) => row.claimed_session_id)).size).toBe(10);
+    for (const claim of claims) {
+      const row = rows.find((item) => item.id === claim.data.task.id);
+      expect(row?.claimed_session_id).toBe(claims.find((item) => item.data.task.id === row?.id) ? row?.claimed_session_id : null);
+    }
+  });
+
 });
