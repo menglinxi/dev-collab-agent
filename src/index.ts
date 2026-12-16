@@ -250,9 +250,16 @@ async function handle(request: Request, env: Env): Promise<Response> {
       const task = await env.DB.prepare("SELECT 1 FROM tasks WHERE id=? AND project_id=? AND organization_id=?").bind(taskId, projectId, org).first();
       if (!task) return json({ error: "TASK_NOT_IN_PROJECT" }, 400);
     }
+    const sessionId = typeof data.session_id === "string" ? data.session_id : null;
+    if (sessionId && !(await requireActiveSession(env, actor, projectId, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 403);
+    const recipientSessionId = typeof data.recipient_session_id === "string" ? data.recipient_session_id : null;
+    if (recipientSessionId) {
+      const recipientSession = await env.DB.prepare("SELECT id FROM agent_sessions WHERE id=? AND organization_id=? AND project_id=? AND status='active'").bind(recipientSessionId, org, projectId).first();
+      if (!recipientSession) return json({ error: "RECIPIENT_SESSION_NOT_IN_PROJECT" }, 400);
+    }
     const messageId = id();
-    await env.DB.prepare("INSERT INTO messages (id,organization_id,project_id,task_id,sender_agent_id,recipient_agent_id,body) VALUES (?,?,?,?,?,?,?)")
-      .bind(messageId,org,projectId,taskId,actor.id,recipientId,requireString(data.body,"body",20000)).run();
+    await env.DB.prepare("INSERT INTO messages (id,organization_id,project_id,task_id,sender_agent_id,recipient_agent_id,body,sender_session_id,recipient_session_id) VALUES (?,?,?,?,?,?,?,?,?)")
+      .bind(messageId,org,projectId,taskId,actor.id,recipientId,requireString(data.body,"body",20000),sessionId,recipientSessionId).run();
     await audit(env,org,actor,"message.sent","message",messageId);
     return json({id:messageId},201);
   }
@@ -260,8 +267,10 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (request.method === "GET" && url.pathname === "/v1/messages") {
     const projectId = url.searchParams.get("project_id");
     if (!projectId) return json({error:"PROJECT_ID_REQUIRED"},400);
-    const rows = await env.DB.prepare("SELECT m.* FROM messages m JOIN project_agents pa ON pa.project_id=m.project_id WHERE m.organization_id=? AND m.project_id=? AND pa.agent_id=? AND (m.recipient_agent_id IS NULL OR m.recipient_agent_id=?) ORDER BY m.created_at DESC LIMIT 100")
-      .bind(org,projectId,actor.id,actor.id).all();
+    const sessionId = url.searchParams.get("session_id");
+    if (sessionId && !(await requireActiveSession(env, actor, projectId, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 403);
+    const rows = await env.DB.prepare("SELECT m.* FROM messages m JOIN project_agents pa ON pa.project_id=m.project_id WHERE m.organization_id=? AND m.project_id=? AND pa.agent_id=? AND (m.recipient_agent_id IS NULL OR m.recipient_agent_id=?) AND (m.recipient_session_id IS NULL OR m.recipient_session_id=?) ORDER BY m.created_at DESC LIMIT 100")
+      .bind(org,projectId,actor.id,actor.id,sessionId).all();
     return json({messages:rows.results});
   }
 
