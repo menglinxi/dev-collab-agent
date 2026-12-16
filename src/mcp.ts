@@ -110,6 +110,23 @@ function createServer(apiCall: ApiCall): McpServer {
     inputSchema: { project_id: z.string().min(1).max(80) }
   }, async ({ project_id }) => call("GET", "/v1/messages?project_id=" + encodeURIComponent(project_id)));
 
+  server.registerTool("devcollab_add_project_agent", {
+    description: "Add an active Agent to a project. Requires owner or maintainer role in that project.",
+    inputSchema: {
+      project_id: z.string().min(1).max(80),
+      agent_id: z.string().min(1).max(80),
+      role: z.enum(["maintainer", "contributor", "reviewer", "reader"]).optional()
+    }
+  }, async ({ project_id, ...payload }) => call("POST", "/v1/projects/" + encodeURIComponent(project_id) + "/agents", payload as Json));
+
+  server.registerTool("devcollab_remove_project_agent", {
+    description: "Remove an Agent from a project. Requires owner or maintainer role; the project owner cannot be removed.",
+    inputSchema: {
+      project_id: z.string().min(1).max(80),
+      agent_id: z.string().min(1).max(80)
+    }
+  }, async ({ project_id, agent_id }) => call("DELETE", "/v1/projects/" + encodeURIComponent(project_id) + "/agents/" + encodeURIComponent(agent_id)));
+
   server.registerTool("devcollab_heartbeat", {
     description: "Update the authenticated Agent's online heartbeat.",
     inputSchema: {}
