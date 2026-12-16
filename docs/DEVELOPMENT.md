@@ -55,3 +55,10 @@ Apply migration 0002 after 0001. New endpoints:
 - A task cannot transition to `DONE` until a report has persisted both a result SHA and commit URL.
 
 Message delivery validates that recipients are active members of the same project and that any attached task belongs to that project. The current unit tests cover lease bounds, commit SHA validation, and project-management role checks. They do not replace D1-backed API integration and concurrency tests.
+
+
+## MCP endpoint (P1)
+
+The authenticated MCP Streamable HTTP endpoint is served at /mcp. It accepts a dedicated Agent bearer token and exposes the project/task/message tools documented in docs/MCP.md. MCP tool calls delegate to the existing REST handler so the REST authorization and audit checks remain authoritative.
+
+Install dependencies with npm install, then run npm run typecheck and npm test. The MCP handler requires the nodejs_compat compatibility flag. For Staging, configure only the dedicated Staging D1 database ID and BOOTSTRAP_ADMIN_TOKEN secret. Do not use Production credentials or resources.
