@@ -18,6 +18,7 @@ const configuredSession = arg("--session", process.env.DEVCOLLAB_SESSION);
 const pollMs = Math.max(1000, Number(arg("--poll-ms", process.env.DEVCOLLAB_POLL_MS || "5000")));
 const leaseSeconds = Math.min(900, Math.max(30, Number(arg("--lease-seconds", "180"))));
 const sessionHeartbeatMs = Math.max(15000, Number(arg("--session-heartbeat-ms", "30000")));
+const handoffThreshold = Math.min(0.95, Math.max(0.5, Number(arg("--handoff-threshold", process.env.DEVCOLLAB_HANDOFF_THRESHOLD || "0.75"))));
 
 if (!server || !token || !project || !executorPath) {
   console.error("Required: --server URL --token TOKEN --project ID --executor ./executor.mjs (or DEVCOLLAB_* env vars).");
@@ -87,6 +88,9 @@ async function heartbeatSession() {
 async function runTask(task) {
   const taskPath = "/v1/tasks/" + encodeURIComponent(task.id);
   const taskSessionId = sessionId;
+  const taskController = new AbortController();
+  const taskSignal = AbortSignal.any([controller.signal, taskController.signal]);
+  let handoffPerformed = false;
   let leaseLost = false;
   let renewing = false;
   const renew = async () => {
@@ -99,13 +103,34 @@ async function runTask(task) {
       console.error(JSON.stringify({ event: "lease_lost", task_id: task.id }));
     } finally { renewing = false; }
   };
+  const requestContextHandoff = async ({ used_tokens, window_tokens, packet, reason = "context_threshold" }) => {
+    if (!Number.isSafeInteger(used_tokens) || !Number.isSafeInteger(window_tokens) || window_tokens <= 0 ||
+        used_tokens / window_tokens < handoffThreshold) {
+      return { triggered: false, threshold: handoffThreshold };
+    }
+    if (!packet || typeof packet !== "object" || Array.isArray(packet)) throw new Error("HANDOFF_PACKET_REQUIRED");
+    const result = await api("/v1/sessions/" + encodeURIComponent(taskSessionId) + "/handoff", "POST", {
+      reason, context_used_tokens: used_tokens, context_window_tokens: window_tokens,
+      task_id: task.id, claim_id: task.claim_id, packet
+    });
+    handoffPerformed = true;
+    sessionId = result.session_id;
+    taskController.abort("SESSION_HANDOFF");
+    console.log(JSON.stringify({
+      event: "session_handoff_ready", handoff_id: result.handoff_id, from_session_id: taskSessionId,
+      session_id: result.session_id, task_id: task.id, claim_id: result.claim_id,
+      context_ratio: used_tokens / window_tokens, packet: result.packet
+    }));
+    return { triggered: true, ...result };
+  };
   const timer = setInterval(renew, Math.max(10000, Math.floor(leaseSeconds * 1000 / 3)));
   try {
     await api(taskPath + "/status", "POST", { claim_id: task.claim_id, session_id: taskSessionId, status: "IN_PROGRESS" });
     const result = await executeTask(task, {
-      api, sessionId: taskSessionId, projectId: project, signal: controller.signal,
+      api, sessionId: taskSessionId, projectId: project, signal: taskSignal,
       heartbeat: () => api("/v1/heartbeat", "POST", {}),
-      heartbeatSession, renewLease: renew
+      heartbeatSession, renewLease: renew, requestContextHandoff,
+      reportContextUsage: requestContextHandoff
     });
     if (leaseLost) throw new Error("CLAIM_LEASE_LOST");
     if (!result || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(result.result_sha || "") || !/^https:\/\/github\.com\//i.test(result.commit_url || "")) {
@@ -119,6 +144,10 @@ async function runTask(task) {
     await api(taskPath + "/status", "POST", { claim_id: task.claim_id, session_id: taskSessionId, status: "REVIEW" });
     console.log(JSON.stringify({ event: "task_submitted_for_review", task_id: task.id, result_sha: result.result_sha }));
   } catch (error) {
+    if (handoffPerformed) {
+      console.error(JSON.stringify({ event: "task_execution_handed_off", task_id: task.id, successor_session_id: sessionId }));
+      return;
+    }
     if (!controller.signal.aborted && !leaseLost) {
       try {
         const reason = String(error?.message || "EXECUTION_FAILED").replaceAll(token, "[REDACTED]").slice(0, 2000);
