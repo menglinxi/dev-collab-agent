@@ -1,5 +1,5 @@
 import { createAgentMcpHandler } from "./mcp";
-import { canManageProject, clampLeaseSeconds, isGitCommitSha } from "./domain";
+import { canManageProject, clampLeaseSeconds, isGitCommitSha, isGitHubCommitUrl } from "./domain";
 export interface Env {
   DB: D1Database;
   BOOTSTRAP_ADMIN_TOKEN: string;
@@ -172,8 +172,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const nextAttemptAt = status === "FAILED" ? new Date(Date.now() + 15000).toISOString() : null;
     const failureReason = status === "FAILED" && typeof data.error === "string" ? data.error.slice(0, 2000) : null;
     if (status === "DONE") {
-      const delivery = await env.DB.prepare("SELECT result_sha,commit_url FROM tasks WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claim_id=? AND lease_expires_at>?").bind(taskStatus[1], org, actor.id, claimId, now()).first();
-      if (!delivery || !(delivery as {result_sha?:string|null}).result_sha || !(delivery as {commit_url?:string|null}).commit_url) return json({ error: "DELIVERY_EVIDENCE_REQUIRED" }, 409);
+      return json({ error: "REVIEWER_APPROVAL_REQUIRED" }, 403);
     }
     const result = await env.DB.prepare("UPDATE tasks SET status=?,result_sha=COALESCE(?,result_sha),next_attempt_at=CASE WHEN ?='FAILED' THEN ? ELSE next_attempt_at END,last_error=CASE WHEN ?='FAILED' THEN ? ELSE last_error END,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claim_id=? AND lease_expires_at>?")
       .bind(status,resultSha,status,nextAttemptAt,status,failureReason,now(),taskStatus[1],org,actor.id,claimId,now()).run();
@@ -269,7 +268,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const resultSha = requireString(data.result_sha, "result_sha", 64);
     if (!isGitCommitSha(resultSha)) return json({ error: "INVALID_RESULT_SHA" }, 400);
     const commitUrl = typeof data.commit_url === "string" ? data.commit_url : null;
-    if (commitUrl && (!commitUrl.startsWith("https://github.com/") || commitUrl.length > 500)) return json({ error: "INVALID_COMMIT_URL" }, 400);
+    if (commitUrl && !isGitHubCommitUrl(commitUrl)) return json({ error: "INVALID_COMMIT_URL" }, 400);
     const testSummary = typeof data.test_summary === "string" ? data.test_summary.slice(0, 4000) : null;
     const evidence = Array.isArray(data.evidence) ? data.evidence.slice(0, 20) : [];
     if (evidence.some((item) => typeof item !== "string" || item.length > 1000)) return json({ error: "INVALID_EVIDENCE" }, 400);
@@ -277,6 +276,23 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (!result.meta.changes) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
     await audit(env, org, actor, "task.reported", "task", reportMatch[1], { result_sha: resultSha, has_commit_url: Boolean(commitUrl), evidence_count: evidence.length });
     return json({ ok: true, result_sha: resultSha, commit_url: commitUrl, evidence_count: evidence.length });
+  }
+
+  const approveMatch = url.pathname.match(/^\/v1\/tasks\/([^/]+)\/approve$/);
+  if (approveMatch && request.method === "POST") {
+    const task = await env.DB.prepare("SELECT id,project_id,status,claimed_by_agent_id,result_sha,commit_url FROM tasks WHERE id=? AND organization_id=?")
+      .bind(approveMatch[1], org).first<{ id: string; project_id: string; status: string; claimed_by_agent_id: string | null; result_sha: string | null; commit_url: string | null }>();
+    if (!task) return json({ error: "NOT_FOUND" }, 404);
+    if (task.claimed_by_agent_id === actor.id) return json({ error: "SELF_APPROVAL_FORBIDDEN" }, 403);
+    const roleRow = await env.DB.prepare("SELECT role FROM project_agents WHERE project_id=? AND agent_id=?").bind(task.project_id, actor.id).first<{ role: string }>();
+    if (!roleRow || !["owner", "maintainer", "reviewer"].includes(roleRow.role)) return json({ error: "ROLE_FORBIDDEN" }, 403);
+    if (!["REVIEW", "ACCEPTANCE"].includes(task.status)) return json({ error: "TASK_NOT_IN_REVIEW" }, 409);
+    if (!task.result_sha || !task.commit_url) return json({ error: "DELIVERY_EVIDENCE_REQUIRED" }, 409);
+    const data = await body(request).catch(() => ({} as Json));
+    const comment = typeof data.comment === "string" ? data.comment.slice(0, 2000) : null;
+    await env.DB.prepare("UPDATE tasks SET status='DONE',updated_at=? WHERE id=? AND organization_id=? AND status IN ('REVIEW','ACCEPTANCE')").bind(now(), task.id, org).run();
+    await audit(env, org, actor, "task.approved", "task", task.id, { result_sha: task.result_sha, comment });
+    return json({ ok: true, id: task.id, status: "DONE", approved_by: actor.id });
   }
 
   return json({ error: "NOT_FOUND" }, 404);
