@@ -148,7 +148,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const leaseSeconds = clampLeaseSeconds(data.lease_seconds);
     const claimId = id();
     const expires = new Date(Date.now() + leaseSeconds * 1000).toISOString();
-    const row = await env.DB.prepare(`UPDATE tasks SET status='CLAIMED', claimed_by_agent_id=?, claim_id=?, lease_expires_at=?, updated_at=?, retry_count=retry_count+1 WHERE id=(SELECT t.id FROM tasks t JOIN project_agents pa ON pa.project_id=t.project_id WHERE t.organization_id=? AND t.project_id=? AND pa.agent_id=? AND (t.assigned_agent_id IS NULL OR t.assigned_agent_id=?) AND ((t.status='READY' OR t.status IN ('CLAIMED','IN_PROGRESS','BLOCKED')) AND t.retry_count<t.max_attempts AND (t.status='READY' OR t.lease_expires_at < ?) OR (t.status='FAILED' AND t.retry_count<t.max_attempts AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=?))) ORDER BY t.priority ASC,t.created_at ASC LIMIT 1) RETURNING id,task_key,title,description,status,baseline_sha,claim_id,lease_expires_at,retry_count,max_attempts`)
+    const row = await env.DB.prepare(`UPDATE tasks SET status='CLAIMED', claimed_by_agent_id=?, claim_id=?, lease_expires_at=?, updated_at=?, retry_count=retry_count+1, last_error=NULL WHERE id=(SELECT t.id FROM tasks t JOIN project_agents pa ON pa.project_id=t.project_id WHERE t.organization_id=? AND t.project_id=? AND pa.agent_id=? AND (t.assigned_agent_id IS NULL OR t.assigned_agent_id=?) AND ((t.status='READY' OR t.status IN ('CLAIMED','IN_PROGRESS','BLOCKED')) AND t.retry_count<t.max_attempts AND (t.status='READY' OR t.lease_expires_at < ?) OR (t.status='FAILED' AND t.retry_count<t.max_attempts AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=?))) ORDER BY t.priority ASC,t.created_at ASC LIMIT 1) RETURNING id,task_key,title,description,status,baseline_sha,claim_id,lease_expires_at,retry_count,max_attempts,last_error`)
       .bind(actor.id, claimId, expires, now(), org, projectId, actor.id, actor.id, now(), now()).first();
     if (!row) return json({ task: null, message: "NO_TASK_AVAILABLE" });
     await audit(env, org, actor, "task.claimed", "task", String((row as {id:string}).id), { claim_id: claimId, lease_expires_at: expires });
@@ -164,12 +164,13 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const claimId = requireString(data.claim_id, "claim_id", 80);
     const resultSha = typeof data.result_sha === "string" ? data.result_sha : null;
     const nextAttemptAt = status === "FAILED" ? new Date(Date.now() + 15000).toISOString() : null;
+    const failureReason = status === "FAILED" && typeof data.error === "string" ? data.error.slice(0, 2000) : null;
     if (status === "DONE") {
       const delivery = await env.DB.prepare("SELECT result_sha,commit_url FROM tasks WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claim_id=? AND lease_expires_at>?").bind(taskStatus[1], org, actor.id, claimId, now()).first();
       if (!delivery || !(delivery as {result_sha?:string|null}).result_sha || !(delivery as {commit_url?:string|null}).commit_url) return json({ error: "DELIVERY_EVIDENCE_REQUIRED" }, 409);
     }
-    const result = await env.DB.prepare("UPDATE tasks SET status=?,result_sha=COALESCE(?,result_sha),next_attempt_at=CASE WHEN ?='FAILED' THEN ? ELSE next_attempt_at END,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claim_id=? AND lease_expires_at>?")
-      .bind(status,resultSha,status,nextAttemptAt,now(),taskStatus[1],org,actor.id,claimId,now()).run();
+    const result = await env.DB.prepare("UPDATE tasks SET status=?,result_sha=COALESCE(?,result_sha),next_attempt_at=CASE WHEN ?='FAILED' THEN ? ELSE next_attempt_at END,last_error=CASE WHEN ?='FAILED' THEN ? ELSE last_error END,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claim_id=? AND lease_expires_at>?")
+      .bind(status,resultSha,status,nextAttemptAt,status,failureReason,now(),taskStatus[1],org,actor.id,claimId,now()).run();
     if (!result.meta.changes) return json({error:"CLAIM_INVALID_OR_EXPIRED"},409);
     await audit(env,org,actor,"task.status_changed","task",taskStatus[1],{status,result_sha:resultSha});
     return json({ok:true,status});

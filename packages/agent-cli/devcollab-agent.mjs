@@ -81,7 +81,10 @@ async function runTask(task) {
     console.log(JSON.stringify({ event: "task_done", task_id: task.id, result_sha: result.result_sha }));
   } catch (error) {
     if (!controller.signal.aborted && !leaseLost) {
-      try { await api(taskPath + "/status", "POST", { claim_id: task.claim_id, status: "FAILED" }); } catch {}
+      try {
+        const reason = String(error?.message || "EXECUTION_FAILED").replaceAll(token, "[REDACTED]").slice(0, 2000);
+        await api(taskPath + "/status", "POST", { claim_id: task.claim_id, status: "FAILED", error: reason });
+      } catch {}
     }
     console.error(JSON.stringify({ event: "task_failed", task_id: task.id, reason: String(error?.message || "EXECUTION_FAILED").slice(0, 200) }));
   } finally { clearInterval(timer); }

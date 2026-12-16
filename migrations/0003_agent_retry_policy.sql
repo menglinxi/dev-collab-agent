@@ -3,3 +3,4 @@ ALTER TABLE tasks ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 4 CHECK(max_a
 ALTER TABLE tasks ADD COLUMN next_attempt_at TEXT;
 
 CREATE INDEX tasks_retry_ready_idx ON tasks(status, next_attempt_at, retry_count);
+ALTER TABLE tasks ADD COLUMN last_error TEXT;
