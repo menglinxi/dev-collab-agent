@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
  * DevCollab local Agent runner. Outbound HTTPS only; task text is never executed as shell.
+ * Each runner owns one persistent project-scoped conversation session.
  */
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
@@ -13,8 +14,10 @@ const server = (arg("--server", process.env.DEVCOLLAB_SERVER) || "").replace(/\/
 const token = arg("--token", process.env.DEVCOLLAB_TOKEN);
 const project = arg("--project", process.env.DEVCOLLAB_PROJECT);
 const executorPath = arg("--executor", process.env.DEVCOLLAB_EXECUTOR);
+const configuredSession = arg("--session", process.env.DEVCOLLAB_SESSION);
 const pollMs = Math.max(1000, Number(arg("--poll-ms", process.env.DEVCOLLAB_POLL_MS || "5000")));
 const leaseSeconds = Math.min(900, Math.max(30, Number(arg("--lease-seconds", "180"))));
+const sessionHeartbeatMs = Math.max(15000, Number(arg("--session-heartbeat-ms", "30000")));
 
 if (!server || !token || !project || !executorPath) {
   console.error("Required: --server URL --token TOKEN --project ID --executor ./executor.mjs (or DEVCOLLAB_* env vars).");
@@ -42,23 +45,60 @@ async function api(path, method = "GET", payload) {
     signal: controller.signal
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || "HTTP_" + response.status);
+  if (!response.ok) {
+    const error = new Error(data.error || "HTTP_" + response.status);
+    error.status = response.status;
+    error.code = data.error;
+    throw error;
+  }
   return data;
+}
+
+let sessionId;
+async function initializeSession() {
+  if (configuredSession) {
+    const resumed = await api("/v1/sessions/" + encodeURIComponent(configuredSession) + "/resume", "POST", {});
+    sessionId = resumed.id || configuredSession;
+  } else {
+    const listed = await api("/v1/sessions?project_id=" + encodeURIComponent(project));
+    const resumable = (listed.sessions || []).find((item) => item.status === "active");
+    if (resumable) {
+      await api("/v1/sessions/" + encodeURIComponent(resumable.id) + "/resume", "POST", {});
+      sessionId = resumable.id;
+    } else {
+      const created = await api("/v1/sessions", "POST", { project_id: project, label: "agent-cli " + new Date().toISOString() });
+      sessionId = created.id;
+    }
+  }
+  if (!sessionId) throw new Error("SESSION_INITIALIZATION_FAILED");
+  console.log(JSON.stringify({ event: "session_ready", session_id: sessionId, project_id: project }));
 }
 const sleep = (ms) => new Promise((done) => {
   const timer = setTimeout(done, ms);
   controller.signal.addEventListener("abort", () => { clearTimeout(timer); done(); }, { once: true });
 });
 
+let sessionHeartbeatBusy = false;
+async function heartbeatSession() {
+  if (sessionHeartbeatBusy || !sessionId || controller.signal.aborted) return;
+  sessionHeartbeatBusy = true;
+  try {
+    await api("/v1/sessions/" + encodeURIComponent(sessionId) + "/heartbeat", "POST", {});
+  } catch (error) {
+    console.error(JSON.stringify({ event: "session_heartbeat_failed", code: error.code || error.message }));
+  } finally { sessionHeartbeatBusy = false; }
+}
+
 async function runTask(task) {
   const taskPath = "/v1/tasks/" + encodeURIComponent(task.id);
+  const taskSessionId = sessionId;
   let leaseLost = false;
   let renewing = false;
   const renew = async () => {
     if (renewing || leaseLost || controller.signal.aborted) return;
     renewing = true;
     try {
-      await api(taskPath + "/lease", "POST", { claim_id: task.claim_id, lease_seconds: leaseSeconds });
+      await api(taskPath + "/lease", "POST", { claim_id: task.claim_id, session_id: taskSessionId, lease_seconds: leaseSeconds });
     } catch {
       leaseLost = true;
       console.error(JSON.stringify({ event: "lease_lost", task_id: task.id }));
@@ -66,42 +106,57 @@ async function runTask(task) {
   };
   const timer = setInterval(renew, Math.max(10000, Math.floor(leaseSeconds * 1000 / 3)));
   try {
-    await api(taskPath + "/status", "POST", { claim_id: task.claim_id, status: "IN_PROGRESS" });
-    const result = await executeTask(task, { api, signal: controller.signal, heartbeat: () => api("/v1/heartbeat", "POST", {}), renewLease: renew });
+    await api(taskPath + "/status", "POST", { claim_id: task.claim_id, session_id: taskSessionId, status: "IN_PROGRESS" });
+    const result = await executeTask(task, {
+      api, sessionId: taskSessionId, projectId: project, signal: controller.signal,
+      heartbeat: () => api("/v1/heartbeat", "POST", {}),
+      heartbeatSession, renewLease: renew
+    });
     if (leaseLost) throw new Error("CLAIM_LEASE_LOST");
     if (!result || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(result.result_sha || "") || !/^https:\/\/github\.com\//i.test(result.commit_url || "")) {
       throw new Error("EXECUTOR_MUST_RETURN_VALID_COMMIT_SHA_AND_GITHUB_URL");
     }
     await api(taskPath + "/report", "POST", {
-      claim_id: task.claim_id, result_sha: result.result_sha, commit_url: result.commit_url,
+      claim_id: task.claim_id, session_id: taskSessionId, result_sha: result.result_sha, commit_url: result.commit_url,
       test_summary: result.test_summary || "Not provided by executor",
       evidence: Array.isArray(result.evidence) ? result.evidence : []
     });
-    await api(taskPath + "/status", "POST", { claim_id: task.claim_id, status: "REVIEW" });
+    await api(taskPath + "/status", "POST", { claim_id: task.claim_id, session_id: taskSessionId, status: "REVIEW" });
     console.log(JSON.stringify({ event: "task_submitted_for_review", task_id: task.id, result_sha: result.result_sha }));
   } catch (error) {
     if (!controller.signal.aborted && !leaseLost) {
       try {
         const reason = String(error?.message || "EXECUTION_FAILED").replaceAll(token, "[REDACTED]").slice(0, 2000);
-        await api(taskPath + "/status", "POST", { claim_id: task.claim_id, status: "FAILED", error: reason });
+        await api(taskPath + "/status", "POST", { claim_id: task.claim_id, session_id: taskSessionId, status: "FAILED", error: reason });
       } catch {}
     }
     console.error(JSON.stringify({ event: "task_failed", task_id: task.id, reason: String(error?.message || "EXECUTION_FAILED").slice(0, 200) }));
   } finally { clearInterval(timer); }
 }
 
-console.log(JSON.stringify({ event: "agent_started", project_id: project, poll_ms: pollMs }));
-while (!controller.signal.aborted) {
-  try {
-    await api("/v1/heartbeat", "POST", {});
-    const response = await api("/v1/tasks/claim", "POST", { project_id: project, lease_seconds: leaseSeconds });
-    if (response.task) await runTask(response.task);
-    else await sleep(pollMs);
-  } catch (error) {
-    if (!controller.signal.aborted) {
-      console.error(JSON.stringify({ event: "poll_error", reason: String(error?.message || "POLL_FAILED").slice(0, 200) }));
-      await sleep(Math.min(30000, pollMs * 2));
+await initializeSession();
+const sessionTimer = setInterval(heartbeatSession, sessionHeartbeatMs);
+console.log(JSON.stringify({ event: "agent_started", project_id: project, session_id: sessionId, poll_ms: pollMs }));
+try {
+  while (!controller.signal.aborted) {
+    try {
+      await api("/v1/heartbeat", "POST", {});
+      const response = await api("/v1/tasks/claim", "POST", { project_id: project, session_id: sessionId, lease_seconds: leaseSeconds });
+      if (response.task) await runTask(response.task);
+      else await sleep(pollMs);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        if (error.code === "SESSION_INVALID_OR_INACTIVE" || error.code === "SESSION_CLOSED") {
+          sessionId = undefined;
+          await initializeSession();
+          continue;
+        }
+        console.error(JSON.stringify({ event: "poll_error", reason: String(error?.message || "POLL_FAILED").slice(0, 200) }));
+        await sleep(Math.min(30000, pollMs * 2));
+      }
     }
   }
+} finally {
+  clearInterval(sessionTimer);
 }
-console.log(JSON.stringify({ event: "agent_stopped" }));
+console.log(JSON.stringify({ event: "agent_stopped", session_id: sessionId }));
