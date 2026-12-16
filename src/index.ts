@@ -198,6 +198,63 @@ async function handle(request: Request, env: Env): Promise<Response> {
     return json({agents:rows.results});
   }
 
+  const memberAdd = url.pathname.match(/^\/v1\/projects\/([^/]+)\/agents$/);
+  if (memberAdd && request.method === "POST") {
+    const roleRow = await env.DB.prepare("SELECT role FROM project_agents WHERE project_id=? AND agent_id=?").bind(memberAdd[1], actor.id).first();
+    const role = roleRow && typeof roleRow === "object" ? (roleRow as {role:string}).role : "";
+    if (!["owner", "maintainer"].includes(role)) return json({ error: "ROLE_FORBIDDEN" }, 403);
+    const data = await body(request);
+    const targetId = requireString(data.agent_id, "agent_id", 80);
+    const targetRole = typeof data.role === "string" ? data.role : "contributor";
+    if (!["maintainer", "contributor", "reviewer", "reader"].includes(targetRole)) return json({ error: "INVALID_ROLE" }, 400);
+    const target = await env.DB.prepare("SELECT id FROM agents WHERE id=? AND organization_id=? AND status!='revoked'").bind(targetId, org).first();
+    if (!target) return json({ error: "AGENT_NOT_FOUND" }, 404);
+    await env.DB.prepare("INSERT INTO project_agents (project_id,agent_id,role) VALUES (?,?,?) ON CONFLICT(project_id,agent_id) DO UPDATE SET role=excluded.role").bind(memberAdd[1], targetId, targetRole).run();
+    await audit(env, org, actor, "project.agent_added", "project", memberAdd[1], { agent_id: targetId, role: targetRole });
+    return json({ ok: true, project_id: memberAdd[1], agent_id: targetId, role: targetRole }, 201);
+  }
+
+  const memberRemove = url.pathname.match(/^\/v1\/projects\/([^/]+)\/agents\/([^/]+)$/);
+  if (memberRemove && request.method === "DELETE") {
+    const roleRow = await env.DB.prepare("SELECT role FROM project_agents WHERE project_id=? AND agent_id=?").bind(memberRemove[1], actor.id).first();
+    const role = roleRow && typeof roleRow === "object" ? (roleRow as {role:string}).role : "";
+    if (!["owner", "maintainer"].includes(role)) return json({ error: "ROLE_FORBIDDEN" }, 403);
+    if (memberRemove[2] === actor.id) return json({ error: "CANNOT_REMOVE_SELF" }, 400);
+    const result = await env.DB.prepare("DELETE FROM project_agents WHERE project_id=? AND agent_id=? AND role!='owner'").bind(memberRemove[1], memberRemove[2]).run();
+    if (!result.meta.changes) return json({ error: "MEMBER_NOT_FOUND_OR_OWNER" }, 404);
+    await audit(env, org, actor, "project.agent_removed", "project", memberRemove[1], { agent_id: memberRemove[2] });
+    return json({ ok: true });
+  }
+
+  const leaseMatch = url.pathname.match(/^\/v1\/tasks\/([^/]+)\/lease$/);
+  if (leaseMatch && request.method === "POST") {
+    const data = await body(request);
+    const claimId = requireString(data.claim_id, "claim_id", 80);
+    const leaseSeconds = Math.min(900, Math.max(30, Number(data.lease_seconds) || 180));
+    const expires = new Date(Date.now() + leaseSeconds * 1000).toISOString();
+    const result = await env.DB.prepare("UPDATE tasks SET lease_expires_at=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claim_id=? AND lease_expires_at>? AND status IN ('CLAIMED','IN_PROGRESS','BLOCKED')").bind(expires, now(), leaseMatch[1], org, actor.id, claimId, now()).run();
+    if (!result.meta.changes) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
+    await audit(env, org, actor, "task.lease_renewed", "task", leaseMatch[1], { lease_expires_at: expires });
+    return json({ ok: true, lease_expires_at: expires });
+  }
+
+  const reportMatch = url.pathname.match(/^\/v1\/tasks\/([^/]+)\/report$/);
+  if (reportMatch && request.method === "POST") {
+    const data = await body(request);
+    const claimId = requireString(data.claim_id, "claim_id", 80);
+    const resultSha = requireString(data.result_sha, "result_sha", 64);
+    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(resultSha)) return json({ error: "INVALID_RESULT_SHA" }, 400);
+    const commitUrl = typeof data.commit_url === "string" ? data.commit_url : null;
+    if (commitUrl && (!commitUrl.startsWith("https://github.com/") || commitUrl.length > 500)) return json({ error: "INVALID_COMMIT_URL" }, 400);
+    const testSummary = typeof data.test_summary === "string" ? data.test_summary.slice(0, 4000) : null;
+    const evidence = Array.isArray(data.evidence) ? data.evidence.slice(0, 20) : [];
+    if (evidence.some((item) => typeof item !== "string" || item.length > 1000)) return json({ error: "INVALID_EVIDENCE" }, 400);
+    const result = await env.DB.prepare("UPDATE tasks SET result_sha=?,commit_url=?,test_summary=?,evidence_json=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claim_id=? AND lease_expires_at>?").bind(resultSha, commitUrl, testSummary, JSON.stringify(evidence), now(), reportMatch[1], org, actor.id, claimId, now()).run();
+    if (!result.meta.changes) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
+    await audit(env, org, actor, "task.reported", "task", reportMatch[1], { result_sha: resultSha, has_commit_url: Boolean(commitUrl), evidence_count: evidence.length });
+    return json({ ok: true, result_sha: resultSha, commit_url: commitUrl, evidence_count: evidence.length });
+  }
+
   return json({ error: "NOT_FOUND" }, 404);
 }
 
