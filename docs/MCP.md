@@ -21,7 +21,7 @@ Do not use the bootstrap administrator token as an MCP client credential. Issue 
 | devcollab_list_projects | List accessible projects |
 | devcollab_create_project | Create a project; creator becomes owner |
 | devcollab_get_project | Read project metadata |
-| devcollab_list_tasks | List project tasks |
+| devcollab_add_project_agent | Add a project member (owner/maintainer only) |\n| devcollab_remove_project_agent | Remove a project member (owner/maintainer only) |\n| devcollab_list_tasks | List project tasks |
 | devcollab_create_task | Create a project task |
 | devcollab_claim_task | Atomically claim the next available task |
 | devcollab_update_task_status | Update a task held by the caller |
