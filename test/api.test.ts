@@ -309,4 +309,49 @@ describe("P006 V1.0 API integration tests", () => {
     }
   });
 
+  it("creates a successor session with a durable packet and transfers an active task claim", async () => {
+    const { sqlite, api } = createTestContext();
+    const bootstrap = "test-bootstrap-secret";
+    const org = await api("POST", "/v1/organizations", bootstrap, { name: "Handoff Org", slug: "handoff-org" });
+    const agent = await api("POST", "/v1/agents", bootstrap, { organization_id: org.data.id, name: "Antigravity" });
+    const project = await api("POST", "/v1/projects", agent.data.token, { project_key: "HANDOFF", name: "Handoff" });
+    const projectId = project.data.id;
+    const source = await api("POST", "/v1/sessions", agent.data.token, { project_id: projectId, label: "long-running" });
+    const task = await api("POST", `/v1/projects/${projectId}/tasks`, agent.data.token, {
+      task_key: "HAND-001", title: "Continue after context rollover", assigned_agent_id: agent.data.id
+    });
+    const claim = await api("POST", "/v1/tasks/claim", agent.data.token, {
+      project_id: projectId, session_id: source.data.id, lease_seconds: 120
+    });
+    expect(claim.data.task.id).toBe(task.data.id);
+    const packet = {
+      objective: "Finish HAND-001",
+      completed: ["Repository inspected", "Implementation started"],
+      remaining: ["Complete implementation", "Run tests"],
+      next_action: "Continue from the current branch and inspect the working tree."
+    };
+    const handed = await api("POST", `/v1/sessions/${source.data.id}/handoff`, agent.data.token, {
+      reason: "context_threshold", context_used_tokens: 150000, context_window_tokens: 200000,
+      task_id: task.data.id, claim_id: claim.data.task.claim_id, packet
+    });
+    expect(handed.status).toBe(200);
+    expect(handed.data.session_id).toBeTruthy();
+    expect(handed.data.session_id).not.toBe(source.data.id);
+    expect(handed.data.claim_id).not.toBe(claim.data.task.claim_id);
+    const sourceRow = sqlite.prepare("SELECT status FROM agent_sessions WHERE id=?").get(source.data.id) as { status: string };
+    const successorRow = sqlite.prepare("SELECT status FROM agent_sessions WHERE id=?").get(handed.data.session_id) as { status: string };
+    const taskRow = sqlite.prepare("SELECT claimed_session_id,claim_id FROM tasks WHERE id=?").get(task.data.id) as { claimed_session_id: string; claim_id: string };
+    expect(sourceRow.status).toBe("closed");
+    expect(successorRow.status).toBe("active");
+    expect(taskRow.claimed_session_id).toBe(handed.data.session_id);
+    expect(taskRow.claim_id).toBe(handed.data.claim_id);
+    const stale = await api("POST", `/v1/tasks/${task.data.id}/status`, agent.data.token, {
+      status: "IN_PROGRESS", session_id: source.data.id, claim_id: claim.data.task.claim_id
+    });
+    expect(stale.status).toBe(409);
+    const fetched = await api("GET", `/v1/handoffs/${handed.data.handoff_id}`, agent.data.token);
+    expect(fetched.status).toBe(200);
+    expect(fetched.data.packet).toEqual(packet);
+  });
+
 });
