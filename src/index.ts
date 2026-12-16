@@ -1,3 +1,4 @@
+import { canManageProject, clampLeaseSeconds, isGitCommitSha } from "./domain";
 export interface Env {
   DB: D1Database;
   BOOTSTRAP_ADMIN_TOKEN: string;
@@ -143,7 +144,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (request.method === "POST" && url.pathname === "/v1/tasks/claim") {
     const data = await body(request);
     const projectId = requireString(data.project_id, "project_id", 80);
-    const leaseSeconds = Math.min(900, Math.max(30, Number(data.lease_seconds) || 180));
+    const leaseSeconds = clampLeaseSeconds(data.lease_seconds);
     const claimId = id();
     const expires = new Date(Date.now() + leaseSeconds * 1000).toISOString();
     const row = await env.DB.prepare(`UPDATE tasks SET status='CLAIMED', claimed_by_agent_id=?, claim_id=?, lease_expires_at=?, updated_at=? WHERE id=(SELECT t.id FROM tasks t JOIN project_agents pa ON pa.project_id=t.project_id WHERE t.organization_id=? AND t.project_id=? AND pa.agent_id=? AND (t.assigned_agent_id IS NULL OR t.assigned_agent_id=?) AND (t.status='READY' OR (t.status='CLAIMED' AND t.lease_expires_at < ?)) ORDER BY t.priority ASC,t.created_at ASC LIMIT 1) RETURNING id,task_key,title,description,status,baseline_sha,claim_id,lease_expires_at`)
@@ -212,7 +213,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (memberAdd && request.method === "POST") {
     const roleRow = await env.DB.prepare("SELECT role FROM project_agents WHERE project_id=? AND agent_id=?").bind(memberAdd[1], actor.id).first();
     const role = roleRow && typeof roleRow === "object" ? (roleRow as {role:string}).role : "";
-    if (!["owner", "maintainer"].includes(role)) return json({ error: "ROLE_FORBIDDEN" }, 403);
+    if (!canManageProject(role)) return json({ error: "ROLE_FORBIDDEN" }, 403);
     const data = await body(request);
     const targetId = requireString(data.agent_id, "agent_id", 80);
     const targetRole = typeof data.role === "string" ? data.role : "contributor";
@@ -253,7 +254,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const data = await body(request);
     const claimId = requireString(data.claim_id, "claim_id", 80);
     const resultSha = requireString(data.result_sha, "result_sha", 64);
-    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(resultSha)) return json({ error: "INVALID_RESULT_SHA" }, 400);
+    if (!isGitCommitSha(resultSha)) return json({ error: "INVALID_RESULT_SHA" }, 400);
     const commitUrl = typeof data.commit_url === "string" ? data.commit_url : null;
     if (commitUrl && (!commitUrl.startsWith("https://github.com/") || commitUrl.length > 500)) return json({ error: "INVALID_COMMIT_URL" }, 400);
     const testSummary = typeof data.test_summary === "string" ? data.test_summary.slice(0, 4000) : null;
