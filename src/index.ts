@@ -271,8 +271,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (!projectId) return json({error:"PROJECT_ID_REQUIRED"},400);
     const sessionId = url.searchParams.get("session_id");
     if (!sessionId || !(await requireActiveSession(env, actor, projectId, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 403);
-    const rows = await env.DB.prepare("SELECT m.* FROM messages m JOIN project_agents pa ON pa.project_id=m.project_id WHERE m.organization_id=? AND m.project_id=? AND pa.agent_id=? AND (m.recipient_agent_id IS NULL OR m.recipient_agent_id=?) AND (m.recipient_session_id IS NULL OR m.recipient_session_id=?) AND (m.sender_session_id IS NULL OR m.sender_session_id=? OR m.recipient_session_id IS NULL) ORDER BY m.created_at DESC LIMIT 100")
-      .bind(org,projectId,actor.id,actor.id,sessionId,sessionId).all();
+    const rows = await env.DB.prepare("SELECT m.* FROM messages m JOIN project_agents pa ON pa.project_id=m.project_id WHERE m.organization_id=? AND m.project_id=? AND pa.agent_id=? AND (m.recipient_agent_id IS NULL OR m.recipient_agent_id=?) AND (m.recipient_session_id IS NULL OR m.recipient_session_id=?) AND (m.sender_session_id IS NULL OR m.sender_session_id=? OR m.recipient_session_id=?) ORDER BY m.created_at DESC LIMIT 100")
+      .bind(org,projectId,actor.id,actor.id,sessionId,sessionId,sessionId).all();
     return json({messages:rows.results});
   }
 
