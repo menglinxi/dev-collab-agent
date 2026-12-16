@@ -14,5 +14,8 @@
   ],
   "vars": {
     "ENVIRONMENT": "staging"
-  }
+  },
+  "compatibility_flags": [
+    "nodejs_compat"
+  ]
 }

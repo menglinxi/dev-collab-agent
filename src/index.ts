@@ -1,3 +1,4 @@
+import { createAgentMcpHandler } from "./mcp";
 import { canManageProject, clampLeaseSeconds, isGitCommitSha } from "./domain";
 export interface Env {
   DB: D1Database;
@@ -274,8 +275,23 @@ async function handle(request: Request, env: Env): Promise<Response> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    try { return await handle(request, env); }
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    try {
+      if (new URL(request.url).pathname === "/mcp") {
+        const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+        if (!token || !(await authenticate(request, env))) return json({ error: "UNAUTHORIZED" }, 401);
+        const mcpHandler = createAgentMcpHandler(async (method, path, payload) => {
+          const headers = new Headers({ authorization: "Bearer " + token });
+          if (payload) headers.set("content-type", "application/json");
+          const internalRequest = new Request("https://devcollab.internal" + path, {
+            method, headers, body: payload ? JSON.stringify(payload) : undefined
+          });
+          return handle(internalRequest, env);
+        });
+        return await mcpHandler(request, env, ctx);
+      }
+      return await handle(request, env);
+    }
     catch (error) {
       const message = error instanceof Error ? error.message : "INTERNAL_ERROR";
       const clientError = message.startsWith("INVALID_");

@@ -1,0 +1,140 @@
+import { McpServer } from "@modelcontextprotocol/server";
+import { createMcpHandler } from "agents/mcp/server";
+import { z } from "zod";
+
+type Json = Record<string, unknown>;
+type ApiCall = (method: string, path: string, payload?: Json) => Promise<Response>;
+
+function createServer(apiCall: ApiCall): McpServer {
+  const server = new McpServer({ name: "DevCollab AI", version: "0.2.0" });
+
+  async function call(method: string, path: string, payload?: Json) {
+    const response = await apiCall(method, path, payload);
+    const data = await response.json().catch(() => ({ error: "INVALID_API_RESPONSE" }));
+    return {
+      content: [{ type: "text" as const, text: JSON.stringify(data) }],
+      ...(response.status >= 400 ? { isError: true } : {})
+    };
+  }
+
+  server.registerTool("devcollab_list_projects", {
+    description: "List projects accessible to the authenticated DevCollab Agent.",
+    inputSchema: {}
+  }, async () => call("GET", "/v1/projects"));
+
+  server.registerTool("devcollab_create_project", {
+    description: "Create a project in the authenticated organization. The creator becomes project owner.",
+    inputSchema: {
+      project_key: z.string().min(1).max(24),
+      name: z.string().min(1).max(160),
+      repository_url: z.string().url().optional(),
+      default_branch: z.string().max(120).optional(),
+      baseline_sha: z.string().max(64).optional(),
+      tech_stack: z.string().max(500).optional()
+    }
+  }, async (args) => call("POST", "/v1/projects", args as Json));
+
+  server.registerTool("devcollab_get_project", {
+    description: "Get project metadata by project ID, if the authenticated Agent is a member.",
+    inputSchema: { project_id: z.string().min(1).max(80) }
+  }, async ({ project_id }) => call("GET", "/v1/projects/" + encodeURIComponent(project_id)));
+
+  server.registerTool("devcollab_list_tasks", {
+    description: "List tasks in a project the authenticated Agent can access.",
+    inputSchema: { project_id: z.string().min(1).max(80) }
+  }, async ({ project_id }) => call("GET", "/v1/tasks?project_id=" + encodeURIComponent(project_id)));
+
+  server.registerTool("devcollab_create_task", {
+    description: "Create a task in an accessible project.",
+    inputSchema: {
+      project_id: z.string().min(1).max(80),
+      task_key: z.string().min(1).max(32),
+      title: z.string().min(1).max(240),
+      description: z.string().max(20000).optional(),
+      priority: z.number().int().min(1).max(5).optional(),
+      acceptance_criteria: z.array(z.string().max(2000)).max(30).optional()
+    }
+  }, async ({ project_id, ...payload }) => call("POST", "/v1/projects/" + encodeURIComponent(project_id) + "/tasks", payload as Json));
+
+  server.registerTool("devcollab_claim_task", {
+    description: "Atomically claim the next available task in a project. Returns a claim_id fencing token and lease expiry.",
+    inputSchema: {
+      project_id: z.string().min(1).max(80),
+      lease_seconds: z.number().int().min(30).max(900).optional()
+    }
+  }, async (args) => call("POST", "/v1/tasks/claim", args as Json));
+
+  server.registerTool("devcollab_update_task_status", {
+    description: "Update a task currently claimed by this Agent. DONE requires a prior delivery report with commit evidence.",
+    inputSchema: {
+      task_id: z.string().min(1).max(80),
+      claim_id: z.string().min(1).max(80),
+      status: z.enum(["IN_PROGRESS", "REVIEW", "ACCEPTANCE", "DONE", "BLOCKED", "FAILED", "CANCELLED"]),
+      result_sha: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i).optional()
+    }
+  }, async ({ task_id, ...payload }) => call("POST", "/v1/tasks/" + encodeURIComponent(task_id) + "/status", payload as Json));
+
+  server.registerTool("devcollab_renew_task_lease", {
+    description: "Renew the current task claim lease. Requires the active claim_id; leases are limited to 30–900 seconds.",
+    inputSchema: {
+      task_id: z.string().min(1).max(80),
+      claim_id: z.string().min(1).max(80),
+      lease_seconds: z.number().int().min(30).max(900).optional()
+    }
+  }, async ({ task_id, ...payload }) => call("POST", "/v1/tasks/" + encodeURIComponent(task_id) + "/lease", payload as Json));
+
+  server.registerTool("devcollab_report_task", {
+    description: "Attach execution results to a currently claimed task. Include full Git commit SHA and canonical GitHub commit URL, plus test summary and evidence references when available.",
+    inputSchema: {
+      task_id: z.string().min(1).max(80),
+      claim_id: z.string().min(1).max(80),
+      result_sha: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i),
+      commit_url: z.string().url().optional(),
+      test_summary: z.string().max(4000).optional(),
+      evidence: z.array(z.string().max(1000)).max(20).optional()
+    }
+  }, async ({ task_id, ...payload }) => call("POST", "/v1/tasks/" + encodeURIComponent(task_id) + "/report", payload as Json));
+
+  server.registerTool("devcollab_send_message", {
+    description: "Send a message to project collaborators, optionally scoped to a task or recipient Agent.",
+    inputSchema: {
+      project_id: z.string().min(1).max(80),
+      body: z.string().min(1).max(20000),
+      task_id: z.string().max(80).optional(),
+      recipient_agent_id: z.string().max(80).optional()
+    }
+  }, async (args) => call("POST", "/v1/messages", args as Json));
+
+  server.registerTool("devcollab_list_messages", {
+    description: "List messages visible to the authenticated Agent in a project.",
+    inputSchema: { project_id: z.string().min(1).max(80) }
+  }, async ({ project_id }) => call("GET", "/v1/messages?project_id=" + encodeURIComponent(project_id)));
+
+  server.registerTool("devcollab_add_project_agent", {
+    description: "Add an active Agent to a project. Requires owner or maintainer role in that project.",
+    inputSchema: {
+      project_id: z.string().min(1).max(80),
+      agent_id: z.string().min(1).max(80),
+      role: z.enum(["maintainer", "contributor", "reviewer", "reader"]).optional()
+    }
+  }, async ({ project_id, ...payload }) => call("POST", "/v1/projects/" + encodeURIComponent(project_id) + "/agents", payload as Json));
+
+  server.registerTool("devcollab_remove_project_agent", {
+    description: "Remove an Agent from a project. Requires owner or maintainer role; the project owner cannot be removed.",
+    inputSchema: {
+      project_id: z.string().min(1).max(80),
+      agent_id: z.string().min(1).max(80)
+    }
+  }, async ({ project_id, agent_id }) => call("DELETE", "/v1/projects/" + encodeURIComponent(project_id) + "/agents/" + encodeURIComponent(agent_id)));
+
+  server.registerTool("devcollab_heartbeat", {
+    description: "Update the authenticated Agent's online heartbeat.",
+    inputSchema: {}
+  }, async () => call("POST", "/v1/heartbeat", {}));
+
+  return server;
+}
+
+export function createAgentMcpHandler(apiCall: ApiCall) {
+  return createMcpHandler(() => createServer(apiCall), { route: "/mcp" });
+}
