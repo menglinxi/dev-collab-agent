@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   buildRecoveryPrompt,
@@ -8,6 +9,8 @@ import {
   saveCheckpoint,
   saveHandoffState,
 } from "./checkpoint.mjs";
+
+const inProcessLocks = new Map();
 
 export function redactSecrets(text, secrets = []) {
   let out = String(text || "");
@@ -30,24 +33,68 @@ function resolveToken(env, checkpoint) {
   return null;
 }
 
-export async function handleStopHook({
+function acquireFileLock(stateDir, conversationId, staleMs = 30000) {
+  mkdirSync(stateDir, { recursive: true });
+  const key = String(conversationId).replace(/[^a-zA-Z0-9._-]/g, "_");
+  const lockPath = join(stateDir, `handoff-${key}.lock`);
+  if (existsSync(lockPath)) {
+    try {
+      const st = statSync(lockPath);
+      if (Date.now() - st.mtimeMs > staleMs) unlinkSync(lockPath);
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    writeFileSync(lockPath, `${process.pid}:${Date.now()}`, { flag: "wx" });
+    return () => {
+      try { if (existsSync(lockPath)) unlinkSync(lockPath); } catch {}
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function findExistingHandoffConversation({ lsAddress, csrfToken, handoffTag, fetchImpl, timeoutMs }) {
+  try {
+    const res = await fetchImpl(`http://${lsAddress}/product.v1.ConversationService/ListConversations`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "connect-protocol-version": "1",
+        "x-antigravity-csrf-token": csrfToken,
+      },
+      body: JSON.stringify({ tags: [handoffTag], pageSize: 10, includeArchived: false }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    const list = Array.isArray(data?.conversations) ? data.conversations : [];
+    const match = list.find((c) => c?.id);
+    return match?.id || null;
+  } catch {
+    return null;
+  }
+}
+
+async function runStopHookCore({
   payload,
   env = process.env,
   stateDir = getDefaultStateDir(),
   fetchImpl = fetch,
   logger = console,
   timeoutMs = 15000,
+  simulateCrashAfterCreateConversation = false,
 }) {
   const terminationReason = payload?.terminationReason || "";
   const conversationId = payload?.conversationId || env.ANTIGRAVITY_CONVERSATION_ID || "";
-  const sanitizedEvent = {
+  logger.error(JSON.stringify({
     event: "antigravity_stop_hook",
     conversationId,
     terminationReason,
     executionNum: payload?.executionNum ?? null,
     continuationActive: Boolean(payload?.continuationActive),
-  };
-  logger.error(JSON.stringify(sanitizedEvent));
+  }));
 
   if (terminationReason !== "MAX_TOKEN_BUDGET_EXCEEDED") {
     return { action: "ignored", reason: terminationReason };
@@ -57,149 +104,261 @@ export async function handleStopHook({
     return { action: "error", error: "MISSING_CONVERSATION_ID" };
   }
 
-  const existing = loadHandoffState(stateDir, conversationId);
-  if (existing?.handoff_completed) {
-    logger.error(JSON.stringify({
-      event: "handoff_idempotent_skip",
-      conversationId,
-      handoff_id: existing.handoff_id,
-      to_conversation_id: existing.to_conversation_id,
-    }));
-    return { action: "skipped_duplicate", handoff: existing };
+  const releaseLock = acquireFileLock(stateDir, conversationId);
+  if (!releaseLock) {
+    logger.error(JSON.stringify({ event: "handoff_concurrent_locked", conversationId }));
+    return { action: "skipped_concurrent_lock" };
   }
 
-  const checkpoint = loadCheckpoint(stateDir, conversationId);
-  if (!checkpoint || !checkpoint.server_url || !checkpoint.session_id) {
-    logger.error(JSON.stringify({ event: "handoff_error", conversationId, error: "CHECKPOINT_OR_SESSION_MISSING" }));
-    return { action: "error", error: "CHECKPOINT_OR_SESSION_MISSING" };
-  }
-
-  const token = resolveToken(env, checkpoint);
-  if (!token) {
-    logger.error(JSON.stringify({ event: "handoff_error", conversationId, error: "MISSING_DEVCOLLAB_TOKEN" }));
-    return { action: "error", error: "MISSING_DEVCOLLAB_TOKEN" };
-  }
-
-  const lsAddress = env.ANTIGRAVITY_LS_ADDRESS || "";
-  const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN || "";
-
-  let handoffData = existing?.handoff_data || null;
-  if (!handoffData) {
-    const handoffPayload = {
-      reason: "MAX_TOKEN_BUDGET_EXCEEDED",
-      ...(checkpoint.task_id && checkpoint.claim_id ? { task_id: checkpoint.task_id, claim_id: checkpoint.claim_id } : {}),
-      packet: {
-        goal: checkpoint.goal,
-        stage: checkpoint.stage,
-        completed: checkpoint.completed,
-        pending: checkpoint.pending,
-        decisions_and_constraints: checkpoint.decisions_and_constraints,
-        git: checkpoint.git,
-        tests: checkpoint.tests,
-        last_error: checkpoint.last_error,
-        next_action: checkpoint.next_action,
-      },
-    };
-    const res = await fetchImpl(`${checkpoint.server_url.replace(/\/$/, "")}/v1/sessions/${encodeURIComponent(checkpoint.session_id)}/handoff`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${token}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(handoffPayload),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const msg = redactSecrets(JSON.stringify(body), [token, csrfToken]);
-      logger.error(JSON.stringify({ event: "handoff_api_failed", status: res.status, detail: msg }));
-      return { action: "error", error: body?.error || `HTTP_${res.status}` };
+  try {
+    const existing = loadHandoffState(stateDir, conversationId);
+    if (existing?.state === "handoff_completed" || existing?.handoff_completed) {
+      logger.error(JSON.stringify({
+        event: "handoff_idempotent_skip",
+        conversationId,
+        handoff_id: existing.handoff_id,
+        to_conversation_id: existing.to_conversation_id,
+      }));
+      return { action: "skipped_duplicate", handoff: existing };
     }
-    handoffData = body;
-    // Persist handoff immediately so CreateConversation failures can retry safely without re-calling /handoff
+
+    const checkpoint = loadCheckpoint(stateDir, conversationId);
+    if (!checkpoint || !checkpoint.server_url || !checkpoint.session_id) {
+      logger.error(JSON.stringify({ event: "handoff_error", conversationId, error: "CHECKPOINT_OR_SESSION_MISSING" }));
+      return { action: "error", error: "CHECKPOINT_OR_SESSION_MISSING" };
+    }
+
+    const token = resolveToken(env, checkpoint);
+    if (!token) {
+      logger.error(JSON.stringify({ event: "handoff_error", conversationId, error: "MISSING_DEVCOLLAB_TOKEN" }));
+      return { action: "error", error: "MISSING_DEVCOLLAB_TOKEN" };
+    }
+
+    const lsAddress = env.ANTIGRAVITY_LS_ADDRESS || "";
+    const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN || "";
+    const handoffTag = existing?.handoff_tag || `devcollab-handoff-${checkpoint.session_id}`;
+
+    let handoffData = existing?.handoff_data || null;
+    if (!handoffData) {
+      // Persist handoff_pending intent before calling /handoff
+      saveHandoffState(stateDir, conversationId, {
+        state: "handoff_pending",
+        handoff_completed: false,
+        from_conversation_id: conversationId,
+        from_session_id: checkpoint.session_id,
+        handoff_tag: handoffTag,
+      });
+
+      const handoffPayload = {
+        reason: "MAX_TOKEN_BUDGET_EXCEEDED",
+        ...(checkpoint.task_id && checkpoint.claim_id ? { task_id: checkpoint.task_id, claim_id: checkpoint.claim_id } : {}),
+        packet: {
+          goal: checkpoint.goal,
+          stage: checkpoint.stage,
+          completed: checkpoint.completed,
+          pending: checkpoint.pending,
+          decisions_and_constraints: checkpoint.decisions_and_constraints,
+          git: checkpoint.git,
+          tests: checkpoint.tests,
+          last_error: checkpoint.last_error,
+          next_action: checkpoint.next_action,
+        },
+      };
+      const res = await fetchImpl(`${checkpoint.server_url.replace(/\/$/, "")}/v1/sessions/${encodeURIComponent(checkpoint.session_id)}/handoff`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(handoffPayload),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = redactSecrets(JSON.stringify(body), [token, csrfToken]);
+        logger.error(JSON.stringify({ event: "handoff_api_failed", status: res.status, detail: msg }));
+        saveHandoffState(stateDir, conversationId, {
+          state: "retry_required",
+          handoff_completed: false,
+          from_conversation_id: conversationId,
+          from_session_id: checkpoint.session_id,
+          handoff_tag: handoffTag,
+          last_error: body?.error || `HTTP_${res.status}`,
+        });
+        return { action: "error", error: body?.error || `HTTP_${res.status}` };
+      }
+      handoffData = body;
+    }
+
+    // Persist conversation_creation_pending before calling CreateConversation
     saveHandoffState(stateDir, conversationId, {
+      state: "conversation_creation_pending",
       handoff_completed: false,
+      from_conversation_id: conversationId,
       from_session_id: checkpoint.session_id,
       handoff_id: handoffData.handoff_id,
       to_session_id: handoffData.session_id,
       new_claim_id: handoffData.claim_id || null,
+      handoff_tag: handoffTag,
+      to_conversation_id: existing?.to_conversation_id || null,
       handoff_data: handoffData,
     });
-  }
 
-  if (!lsAddress || !csrfToken) {
-    logger.error(JSON.stringify({ event: "create_conversation_failed", error: "MISSING_HOST_LS_OR_CSRF" }));
-    return { action: "retry_pending", error: "MISSING_HOST_LS_OR_CSRF", handoff_id: handoffData.handoff_id };
-  }
+    if (!lsAddress || !csrfToken) {
+      logger.error(JSON.stringify({ event: "create_conversation_failed", error: "MISSING_HOST_LS_OR_CSRF" }));
+      saveHandoffState(stateDir, conversationId, {
+        state: "retry_required",
+        handoff_completed: false,
+        from_conversation_id: conversationId,
+        from_session_id: checkpoint.session_id,
+        handoff_id: handoffData.handoff_id,
+        to_session_id: handoffData.session_id,
+        new_claim_id: handoffData.claim_id || null,
+        handoff_tag: handoffTag,
+        handoff_data: handoffData,
+        last_error: "MISSING_HOST_LS_OR_CSRF",
+      });
+      return { action: "retry_pending", error: "MISSING_HOST_LS_OR_CSRF", handoff_id: handoffData.handoff_id };
+    }
 
-  const promptText = buildRecoveryPrompt(checkpoint, handoffData);
-  const createBody = {
-    ...(env.ANTIGRAVITY_PROJECT_ID ? { projectId: env.ANTIGRAVITY_PROJECT_ID } : {}),
-    title: `DevCollab 续接: ${checkpoint.task_id || checkpoint.project_id}`,
-    model: env.ANTIGRAVITY_HANDOFF_MODEL || "flash",
-    tags: ["devcollab", "handoff"],
-    prompt: [{ text: promptText }],
-  };
+    // Dedup check: if an earlier attempt crashed right after CreateConversation succeeded,
+    // recover the existing conversation by its unique handoffTag instead of creating a duplicate.
+    let newConvId = existing?.to_conversation_id || null;
+    if (!newConvId) {
+      newConvId = await findExistingHandoffConversation({ lsAddress, csrfToken, handoffTag, fetchImpl, timeoutMs });
+      if (newConvId) {
+        logger.error(JSON.stringify({ event: "conversation_recovered_by_tag", handoffTag, to_conversation_id: newConvId }));
+      }
+    }
 
-  let convRes;
-  try {
-    convRes = await fetchImpl(`http://${lsAddress}/product.v1.ConversationService/CreateConversation`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "connect-protocol-version": "1",
-        "x-antigravity-csrf-token": csrfToken,
-      },
-      body: JSON.stringify(createBody),
-      signal: AbortSignal.timeout(timeoutMs),
+    if (!newConvId) {
+      const promptText = buildRecoveryPrompt(checkpoint, handoffData);
+      const createBody = {
+        ...(env.ANTIGRAVITY_PROJECT_ID ? { projectId: env.ANTIGRAVITY_PROJECT_ID } : {}),
+        title: `DevCollab 续接: ${checkpoint.task_id || checkpoint.project_id}`,
+        model: env.ANTIGRAVITY_HANDOFF_MODEL || "flash",
+        tags: ["devcollab", "handoff", handoffTag],
+        prompt: [{ text: promptText }],
+      };
+
+      let convRes;
+      try {
+        convRes = await fetchImpl(`http://${lsAddress}/product.v1.ConversationService/CreateConversation`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "connect-protocol-version": "1",
+            "x-antigravity-csrf-token": csrfToken,
+          },
+          body: JSON.stringify(createBody),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (error) {
+        const msg = redactSecrets(error instanceof Error ? error.message : String(error), [token, csrfToken]);
+        logger.error(JSON.stringify({ event: "create_conversation_network_error", error: msg }));
+        saveHandoffState(stateDir, conversationId, {
+          state: "retry_required",
+          handoff_completed: false,
+          from_conversation_id: conversationId,
+          from_session_id: checkpoint.session_id,
+          handoff_id: handoffData.handoff_id,
+          to_session_id: handoffData.session_id,
+          new_claim_id: handoffData.claim_id || null,
+          handoff_tag: handoffTag,
+          handoff_data: handoffData,
+          last_error: "CREATE_CONVERSATION_NETWORK_ERROR",
+        });
+        return { action: "retry_pending", error: "CREATE_CONVERSATION_NETWORK_ERROR", handoff_id: handoffData.handoff_id };
+      }
+
+      const convData = await convRes.json().catch(() => null);
+      newConvId = convData?.conversation?.id || null;
+      if (!convRes.ok || !newConvId) {
+        const msg = redactSecrets(JSON.stringify(convData || {}), [token, csrfToken]);
+        logger.error(JSON.stringify({ event: "create_conversation_http_error", status: convRes.status, detail: msg }));
+        saveHandoffState(stateDir, conversationId, {
+          state: "retry_required",
+          handoff_completed: false,
+          from_conversation_id: conversationId,
+          from_session_id: checkpoint.session_id,
+          handoff_id: handoffData.handoff_id,
+          to_session_id: handoffData.session_id,
+          new_claim_id: handoffData.claim_id || null,
+          handoff_tag: handoffTag,
+          handoff_data: handoffData,
+          last_error: `CREATE_CONVERSATION_HTTP_${convRes.status}`,
+        });
+        return { action: "retry_pending", error: `CREATE_CONVERSATION_HTTP_${convRes.status}`, handoff_id: handoffData.handoff_id };
+      }
+
+      if (simulateCrashAfterCreateConversation) {
+        throw new Error("SIMULATED_CRASH_BEFORE_STATE_PERSIST");
+      }
+    }
+
+    // Transition to conversation_created before writing successor checkpoint
+    saveHandoffState(stateDir, conversationId, {
+      state: "conversation_created",
+      handoff_completed: false,
+      from_conversation_id: conversationId,
+      to_conversation_id: newConvId,
+      from_session_id: checkpoint.session_id,
+      to_session_id: handoffData.session_id,
+      handoff_id: handoffData.handoff_id,
+      new_claim_id: handoffData.claim_id || null,
+      handoff_tag: handoffTag,
+      handoff_data: handoffData,
     });
-  } catch (error) {
-    const msg = redactSecrets(error instanceof Error ? error.message : String(error), [token, csrfToken]);
-    logger.error(JSON.stringify({ event: "create_conversation_network_error", error: msg }));
-    return { action: "retry_pending", error: "CREATE_CONVERSATION_NETWORK_ERROR", handoff_id: handoffData.handoff_id };
+
+    saveCheckpoint(stateDir, {
+      ...checkpoint,
+      conversation_id: newConvId,
+      session_id: handoffData.session_id,
+      claim_id: handoffData.claim_id || null,
+      handoff_id: handoffData.handoff_id,
+      stage: "resumed_from_handoff",
+    });
+
+    const finalState = {
+      state: "handoff_completed",
+      handoff_completed: true,
+      from_conversation_id: conversationId,
+      to_conversation_id: newConvId,
+      from_session_id: checkpoint.session_id,
+      to_session_id: handoffData.session_id,
+      handoff_id: handoffData.handoff_id,
+      task_id: handoffData.task_id || checkpoint.task_id || null,
+      old_claim_id: checkpoint.claim_id || null,
+      new_claim_id: handoffData.claim_id || null,
+      handoff_tag: handoffTag,
+      handoff_data: handoffData,
+    };
+    saveHandoffState(stateDir, conversationId, finalState);
+    logger.error(JSON.stringify({
+      event: "handoff_succeeded",
+      from_conversation_id: conversationId,
+      to_conversation_id: newConvId,
+      from_session_id: checkpoint.session_id,
+      to_session_id: handoffData.session_id,
+      handoff_id: handoffData.handoff_id,
+    }));
+
+    return { action: "handed_off", ...finalState };
+  } finally {
+    releaseLock();
   }
+}
 
-  const convData = await convRes.json().catch(() => null);
-  const newConvId = convData?.conversation?.id;
-  if (!convRes.ok || !newConvId) {
-    const msg = redactSecrets(JSON.stringify(convData || {}), [token, csrfToken]);
-    logger.error(JSON.stringify({ event: "create_conversation_http_error", status: convRes.status, detail: msg }));
-    return { action: "retry_pending", error: `CREATE_CONVERSATION_HTTP_${convRes.status}`, handoff_id: handoffData.handoff_id };
+export async function handleStopHook(options) {
+  const key = `${options?.stateDir || "default"}:${options?.payload?.conversationId || options?.env?.ANTIGRAVITY_CONVERSATION_ID || ""}`;
+  const prev = inProcessLocks.get(key) || Promise.resolve();
+  const next = prev.catch(() => {}).then(() => runStopHookCore(options));
+  inProcessLocks.set(key, next);
+  try {
+    return await next;
+  } finally {
+    if (inProcessLocks.get(key) === next) inProcessLocks.delete(key);
   }
-
-  // Bind successor conversation to successor session + new claim + handoff_id
-  saveCheckpoint(stateDir, {
-    ...checkpoint,
-    conversation_id: newConvId,
-    session_id: handoffData.session_id,
-    claim_id: handoffData.claim_id || null,
-    handoff_id: handoffData.handoff_id,
-    stage: "resumed_from_handoff",
-  });
-
-  const finalState = {
-    handoff_completed: true,
-    from_conversation_id: conversationId,
-    to_conversation_id: newConvId,
-    from_session_id: checkpoint.session_id,
-    to_session_id: handoffData.session_id,
-    handoff_id: handoffData.handoff_id,
-    task_id: handoffData.task_id || checkpoint.task_id || null,
-    old_claim_id: checkpoint.claim_id || null,
-    new_claim_id: handoffData.claim_id || null,
-    handoff_data: handoffData,
-  };
-  saveHandoffState(stateDir, conversationId, finalState);
-  logger.error(JSON.stringify({
-    event: "handoff_succeeded",
-    from_conversation_id: conversationId,
-    to_conversation_id: newConvId,
-    from_session_id: checkpoint.session_id,
-    to_session_id: handoffData.session_id,
-    handoff_id: handoffData.handoff_id,
-  }));
-
-  return { action: "handed_off", ...finalState };
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {

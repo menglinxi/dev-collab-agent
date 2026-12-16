@@ -5,6 +5,7 @@
  */
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
+import { captureGitState, getDefaultStateDir, saveCheckpoint } from "../antigravity-adapter/checkpoint.mjs";
 
 function arg(name, fallback) {
   const index = process.argv.indexOf(name);
@@ -15,6 +16,9 @@ const token = arg("--token", process.env.DEVCOLLAB_TOKEN);
 const project = arg("--project", process.env.DEVCOLLAB_PROJECT);
 const executorPath = arg("--executor", process.env.DEVCOLLAB_EXECUTOR);
 let configuredSession = arg("--session", process.env.DEVCOLLAB_SESSION);
+const conversationId = arg("--conversation-id", process.env.ANTIGRAVITY_CONVERSATION_ID || "");
+const stateDir = arg("--state-dir", process.env.DEVCOLLAB_STATE_DIR || getDefaultStateDir());
+const repoDir = arg("--repo-dir", process.env.DEVCOLLAB_REPO_DIR || process.cwd());
 const pollMs = Math.max(1000, Number(arg("--poll-ms", process.env.DEVCOLLAB_POLL_MS || "5000")));
 const leaseSeconds = Math.min(900, Math.max(30, Number(arg("--lease-seconds", "180"))));
 const sessionHeartbeatMs = Math.max(15000, Number(arg("--session-heartbeat-ms", "30000")));
@@ -88,11 +92,48 @@ async function heartbeatSession() {
 async function runTask(task) {
   const taskPath = "/v1/tasks/" + encodeURIComponent(task.id);
   const taskSessionId = sessionId;
+  const activeConversationId = conversationId || taskSessionId;
   const taskController = new AbortController();
   const taskSignal = AbortSignal.any([controller.signal, taskController.signal]);
   let handoffPerformed = false;
   let leaseLost = false;
   let renewing = false;
+  let latestCheckpoint = {
+    conversation_id: activeConversationId,
+    server_url: server,
+    project_id: project,
+    session_id: taskSessionId,
+    task_id: task.id,
+    claim_id: task.claim_id,
+    goal: task.title || task.task_key || "",
+    stage: "claimed",
+    completed: ["task claimed"],
+    pending: ["execute task", "run tests", "report commit"],
+    decisions_and_constraints: ["staging only", "no self-approval"],
+    tests: { command: "pending", status: "pending", summary: "" },
+    last_error: null,
+    next_action: "transition to IN_PROGRESS and execute task",
+  };
+  const updateCheckpoint = (patch = {}) => {
+    latestCheckpoint = {
+      ...latestCheckpoint,
+      ...patch,
+      conversation_id: activeConversationId,
+      server_url: server,
+      project_id: project,
+      session_id: taskSessionId,
+      task_id: task.id,
+      claim_id: task.claim_id,
+      git: patch.git || captureGitState(repoDir),
+    };
+    try {
+      return saveCheckpoint(stateDir, latestCheckpoint);
+    } catch (err) {
+      console.error(JSON.stringify({ event: "checkpoint_save_failed", reason: err instanceof Error ? err.message : String(err) }));
+      return latestCheckpoint;
+    }
+  };
+  updateCheckpoint();
   const renew = async () => {
     if (renewing || leaseLost || controller.signal.aborted) return;
     renewing = true;
@@ -126,31 +167,47 @@ async function runTask(task) {
   const timer = setInterval(renew, Math.max(10000, Math.floor(leaseSeconds * 1000 / 3)));
   try {
     await api(taskPath + "/status", "POST", { claim_id: task.claim_id, session_id: taskSessionId, status: "IN_PROGRESS" });
+    updateCheckpoint({ stage: "in_progress", completed: ["task claimed", "status IN_PROGRESS"], next_action: "execute task steps" });
     const result = await executeTask(task, {
       api, sessionId: taskSessionId, projectId: project, signal: taskSignal,
       heartbeat: () => api("/v1/heartbeat", "POST", {}),
       heartbeatSession, renewLease: renew, requestContextHandoff,
-      reportContextUsage: requestContextHandoff
+      reportContextUsage: requestContextHandoff,
+      saveCheckpoint: updateCheckpoint
     });
     if (leaseLost) throw new Error("CLAIM_LEASE_LOST");
     if (!result || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(result.result_sha || "") || !/^https:\/\/github\.com\//i.test(result.commit_url || "")) {
       throw new Error("EXECUTOR_MUST_RETURN_VALID_COMMIT_SHA_AND_GITHUB_URL");
     }
+    updateCheckpoint({
+      stage: "tested",
+      completed: [...new Set([...latestCheckpoint.completed, "tests completed", "commit created"])],
+      pending: ["report delivery", "submit REVIEW"],
+      tests: { command: "executor_tests", status: "passed", summary: result.test_summary || "" },
+      next_action: "report delivery and submit REVIEW",
+    });
     await api(taskPath + "/report", "POST", {
       claim_id: task.claim_id, session_id: taskSessionId, result_sha: result.result_sha, commit_url: result.commit_url,
       test_summary: result.test_summary || "Not provided by executor",
       evidence: Array.isArray(result.evidence) ? result.evidence : []
     });
     await api(taskPath + "/status", "POST", { claim_id: task.claim_id, session_id: taskSessionId, status: "REVIEW" });
+    updateCheckpoint({
+      stage: "review",
+      completed: [...new Set([...latestCheckpoint.completed, "delivery reported", "submitted REVIEW"])],
+      pending: ["reviewer approval"],
+      next_action: "await reviewer approval",
+    });
     console.log(JSON.stringify({ event: "task_submitted_for_review", task_id: task.id, result_sha: result.result_sha }));
   } catch (error) {
     if (handoffPerformed) {
       console.error(JSON.stringify({ event: "task_execution_handed_off", task_id: task.id, successor_session_id: sessionId }));
       return;
     }
+    const reason = String(error?.message || "EXECUTION_FAILED").replaceAll(token, "[REDACTED]").slice(0, 2000);
+    updateCheckpoint({ stage: "failed", last_error: reason, next_action: "retry or inspect error" });
     if (!controller.signal.aborted && !leaseLost) {
       try {
-        const reason = String(error?.message || "EXECUTION_FAILED").replaceAll(token, "[REDACTED]").slice(0, 2000);
         await api(taskPath + "/status", "POST", { claim_id: task.claim_id, session_id: taskSessionId, status: "FAILED", error: reason });
       } catch {}
     }

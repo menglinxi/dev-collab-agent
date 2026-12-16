@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export function getDefaultStateDir(baseDir = process.cwd()) {
@@ -8,6 +8,57 @@ export function getDefaultStateDir(baseDir = process.cwd()) {
 
 function safeFileKey(id) {
   return String(id || "unknown").replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+/**
+ * Atomically writes JSON to targetPath via a temp file, preserving the
+ * previous valid file as `.bak` before replacing it.
+ */
+export function writeJsonAtomic(targetPath, data) {
+  const serialized = JSON.stringify(data, null, 2);
+  // Validate serialized JSON before touching disk
+  JSON.parse(serialized);
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+  const bakPath = `${targetPath}.bak`;
+
+  try {
+    writeFileSync(tmpPath, serialized, "utf8");
+    if (existsSync(targetPath)) {
+      try {
+        JSON.parse(readFileSync(targetPath, "utf8"));
+        copyFileSync(targetPath, bakPath);
+      } catch {
+        // Existing primary file is already corrupt; keep any valid .bak untouched
+      }
+    }
+    renameSync(tmpPath, targetPath);
+  } catch (error) {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw error;
+  }
+}
+
+export function readJsonWithBackup(targetPath) {
+  const bakPath = `${targetPath}.bak`;
+  if (existsSync(targetPath)) {
+    try {
+      return JSON.parse(readFileSync(targetPath, "utf8"));
+    } catch {
+      // Fall through to backup recovery
+    }
+  }
+  if (existsSync(bakPath)) {
+    try {
+      return JSON.parse(readFileSync(bakPath, "utf8"));
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 export function captureGitState(repoDir) {
@@ -53,29 +104,49 @@ export function saveCheckpoint(stateDir, checkpoint) {
     last_error: checkpoint.last_error || null,
     next_action: checkpoint.next_action || "",
     handoff_id: checkpoint.handoff_id || null,
+    token_env_file: checkpoint.token_env_file || null,
+    token_env_key: checkpoint.token_env_key || null,
     updated_at: new Date().toISOString(),
   };
   const filePath = join(stateDir, `checkpoint-${safeFileKey(record.conversation_id)}.json`);
-  writeFileSync(filePath, JSON.stringify(record, null, 2), "utf8");
+  writeJsonAtomic(filePath, record);
   return record;
 }
 
 export function loadCheckpoint(stateDir, conversationId) {
   const filePath = join(stateDir, `checkpoint-${safeFileKey(conversationId)}.json`);
-  if (!existsSync(filePath)) return null;
-  return JSON.parse(readFileSync(filePath, "utf8"));
+  return readJsonWithBackup(filePath);
 }
 
 export function loadHandoffState(stateDir, conversationId) {
   const filePath = join(stateDir, `handoff-${safeFileKey(conversationId)}.json`);
-  if (!existsSync(filePath)) return null;
-  return JSON.parse(readFileSync(filePath, "utf8"));
+  return readJsonWithBackup(filePath);
 }
 
 export function saveHandoffState(stateDir, conversationId, state) {
   mkdirSync(stateDir, { recursive: true });
   const filePath = join(stateDir, `handoff-${safeFileKey(conversationId)}.json`);
-  writeFileSync(filePath, JSON.stringify({ ...state, updated_at: new Date().toISOString() }, null, 2), "utf8");
+  writeJsonAtomic(filePath, { ...state, updated_at: new Date().toISOString() });
+}
+
+export function verifyCheckpointConsistency(checkpoint, expected = {}) {
+  const mismatches = [];
+  if (!checkpoint) {
+    return { ok: false, mismatches: ["CHECKPOINT_MISSING"] };
+  }
+  if (expected.task_id && checkpoint.task_id !== expected.task_id) {
+    mismatches.push(`task_id mismatch: ${checkpoint.task_id} !== ${expected.task_id}`);
+  }
+  if (expected.session_id && checkpoint.session_id !== expected.session_id) {
+    mismatches.push(`session_id mismatch: ${checkpoint.session_id} !== ${expected.session_id}`);
+  }
+  if (expected.claim_id && checkpoint.claim_id !== expected.claim_id) {
+    mismatches.push(`claim_id mismatch: ${checkpoint.claim_id} !== ${expected.claim_id}`);
+  }
+  if (expected.branch && checkpoint.git?.branch && checkpoint.git.branch !== "unknown" && checkpoint.git.branch !== expected.branch) {
+    mismatches.push(`git.branch mismatch: ${checkpoint.git.branch} !== ${expected.branch}`);
+  }
+  return { ok: mismatches.length === 0, mismatches };
 }
 
 export function buildRecoveryPrompt(checkpoint, handoff) {
