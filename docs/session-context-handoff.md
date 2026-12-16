@@ -16,7 +16,7 @@ Include objective, constraints, completed and remaining work, decisions, artifac
 
 ## Safety
 
-- Handoff is single-use per source session; the database enforces one handoff per source and successor.
+- Handoff is single-use per source session; the database enforces one handoff per source and successor. Repeated POSTs for the same source session replay the original handoff response (including the same successor and rotated claim) so host retries after a lost response are safe.
 - The source session is closed after successful transfer.
 - When transferring a task, the task's claimed_session_id and claim_id rotate together. The old session's fencing token is invalid immediately.
 - A failed/raced claim transfer does not intentionally hand the task to a different session; the source session remains active.
