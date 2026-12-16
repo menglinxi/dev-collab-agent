@@ -12,13 +12,13 @@
   },
   "dependencies": {
     "agents": "^0.20.0",
-    "@modelcontextprotocol/server": "2.3.1",
+    "@modelcontextprotocol/server": "2.0.0",
     "zod": "^4.1.12"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20261216.0",
+    "@cloudflare/workers-types": "^5.20261214.1",
     "typescript": "^5.9.3",
     "vitest": "^3.2.4",
-    "wrangler": "^4.50.0"
+    "wrangler": "4.112.0"
   }
 }
