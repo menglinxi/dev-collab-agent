@@ -111,15 +111,15 @@ describe("P006 V1.0 API integration tests", () => {
     const proj = await api("POST", "/v1/projects", gpt.data.token, { project_key: "P006", name: "DevCollab" });
     expect(proj.status).toBe(201);
     const projectId = proj.data.id;
+    expect((await api("POST", `/v1/projects/${projectId}/agents`, gpt.data.token, { agent_id: anti.data.id, role: "contributor" })).status).toBe(201);
+    expect((await api("POST", `/v1/projects/${projectId}/agents`, gpt.data.token, { agent_id: reviewer.data.id, role: "reviewer" })).status).toBe(201);
+    expect((await api("POST", `/v1/projects/${projectId}/agents`, gpt.data.token, { agent_id: reader.data.id, role: "reader" })).status).toBe(201);
+
     for (const agent of [gpt, anti, reviewer, reader]) {
       const createdSession = await api("POST", "/v1/sessions", agent.data.token, { project_id: projectId, label: agent.data.name + " test conversation" });
       expect(createdSession.status).toBe(201);
       sessionByToken.set(agent.data.token, createdSession.data.id);
     }
-
-    expect((await api("POST", `/v1/projects/${projectId}/agents`, gpt.data.token, { agent_id: anti.data.id, role: "contributor" })).status).toBe(201);
-    expect((await api("POST", `/v1/projects/${projectId}/agents`, gpt.data.token, { agent_id: reviewer.data.id, role: "reviewer" })).status).toBe(201);
-    expect((await api("POST", `/v1/projects/${projectId}/agents`, gpt.data.token, { agent_id: reader.data.id, role: "reader" })).status).toBe(201);
 
     // 1. Concurrent claim: 2 agents race for 1 READY task
     const t1 = await api("POST", `/v1/projects/${projectId}/tasks`, gpt.data.token, {
