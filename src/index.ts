@@ -44,6 +44,11 @@ function requireString(value: unknown, field: string, max = 5000): string {
   return value.trim();
 }
 
+async function requireActiveSession(env: Env, actor: Actor, projectId: string, sessionId: string) {
+  return env.DB.prepare("SELECT id FROM agent_sessions WHERE id=? AND organization_id=? AND project_id=? AND agent_id=? AND status='active'")
+    .bind(sessionId, actor.organization_id, projectId, actor.id).first<{ id: string }>();
+}
+
 async function handle(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/health") return json({ ok: true, service: "dev-collab-agent", environment: env.ENVIRONMENT ?? "unknown" });
@@ -86,6 +91,47 @@ async function handle(request: Request, env: Env): Promise<Response> {
   const actor = await authenticate(request, env);
   if (!actor) return json({ error: "UNAUTHORIZED" }, 401);
   const org = actor.organization_id;
+
+  if (request.method === "POST" && url.pathname === "/v1/sessions") {
+    const data = await body(request);
+    const projectId = requireString(data.project_id, "project_id", 80);
+    const member = await env.DB.prepare("SELECT 1 FROM project_agents WHERE project_id=? AND agent_id=?").bind(projectId, actor.id).first();
+    if (!member) return json({ error: "PROJECT_FORBIDDEN" }, 403);
+    const sessionId = id();
+    const label = typeof data.label === "string" ? data.label.slice(0, 160) : "";
+    await env.DB.prepare("INSERT INTO agent_sessions (id,organization_id,project_id,agent_id,label) VALUES (?,?,?,?,?)")
+      .bind(sessionId, org, projectId, actor.id, label).run();
+    await audit(env, org, actor, "session.created", "session", sessionId, { project_id: projectId });
+    return json({ id: sessionId, project_id: projectId, agent_id: actor.id, status: "active" }, 201);
+  }
+
+  if (request.method === "GET" && url.pathname === "/v1/sessions") {
+    const projectId = url.searchParams.get("project_id");
+    if (!projectId) return json({ error: "PROJECT_ID_REQUIRED" }, 400);
+    const rows = await env.DB.prepare("SELECT id,project_id,agent_id,label,status,created_at,last_seen_at,closed_at FROM agent_sessions WHERE organization_id=? AND project_id=? AND agent_id=? ORDER BY created_at DESC")
+      .bind(org, projectId, actor.id).all();
+    return json({ sessions: rows.results });
+  }
+
+  const sessionAction = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/(resume|heartbeat|close)$/);
+  if (sessionAction && request.method === "POST") {
+    const sessionId = sessionAction[1];
+    const action = sessionAction[2];
+    const session = await env.DB.prepare("SELECT id,status FROM agent_sessions WHERE id=? AND organization_id=? AND agent_id=?")
+      .bind(sessionId, org, actor.id).first<{ id: string; status: string }>();
+    if (!session) return json({ error: "SESSION_NOT_FOUND" }, 404);
+    if (session.status === "closed") return json({ error: "SESSION_CLOSED" }, 409);
+    if (action === "close") {
+      await env.DB.batch([
+        env.DB.prepare("UPDATE agent_sessions SET status='closed',closed_at=?,last_seen_at=? WHERE id=? AND status!='closed'").bind(now(), now(), sessionId),
+        env.DB.prepare("UPDATE tasks SET lease_expires_at=?,updated_at=? WHERE claimed_session_id=? AND status IN ('CLAIMED','IN_PROGRESS','BLOCKED')").bind(now(), now(), sessionId)
+      ]);
+      await audit(env, org, actor, "session.closed", "session", sessionId);
+      return json({ ok: true, id: sessionId, status: "closed" });
+    }
+    await env.DB.prepare("UPDATE agent_sessions SET status='active',last_seen_at=? WHERE id=? AND status!='closed'").bind(now(), sessionId).run();
+    return json({ ok: true, id: sessionId, status: "active", resumed: action === "resume" });
+  }
 
   if (request.method === "GET" && url.pathname === "/v1/projects") {
     const rows = await env.DB.prepare("SELECT p.* FROM projects p JOIN project_agents pa ON pa.project_id=p.id WHERE p.organization_id=? AND pa.agent_id=? ORDER BY p.created_at DESC")
