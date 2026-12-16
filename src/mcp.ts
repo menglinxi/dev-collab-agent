@@ -52,7 +52,8 @@ function createServer(apiCall: ApiCall): McpServer {
       title: z.string().min(1).max(240),
       description: z.string().max(20000).optional(),
       priority: z.number().int().min(1).max(5).optional(),
-      acceptance_criteria: z.array(z.string().max(2000)).max(30).optional()
+      acceptance_criteria: z.array(z.string().max(2000)).max(30).optional(),
+      assigned_agent_id: z.string().min(1).max(80).optional()
     }
   }, async ({ project_id, ...payload }) => call("POST", "/v1/projects/" + encodeURIComponent(project_id) + "/tasks", payload as Json));
 
