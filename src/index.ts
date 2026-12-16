@@ -124,11 +124,17 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const taskKey = requireString(data.task_key, "task_key", 32).toUpperCase();
     const title = requireString(data.title, "title", 240);
     const description = typeof data.description === "string" ? data.description.slice(0, 20000) : "";
+    const assignedAgentId = data.assigned_agent_id == null ? null : requireString(data.assigned_agent_id, "assigned_agent_id", 80);
+    if (assignedAgentId) {
+      const assignee = await env.DB.prepare("SELECT a.id FROM agents a JOIN project_agents pa ON pa.agent_id=a.id WHERE a.id=? AND a.organization_id=? AND pa.project_id=? AND a.status!='revoked'")
+        .bind(assignedAgentId, org, projectId).first();
+      if (!assignee) return json({ error: "ASSIGNEE_NOT_IN_PROJECT" }, 400);
+    }
     const project = await env.DB.prepare("SELECT baseline_sha, organization_id FROM projects WHERE id=? AND organization_id=?").bind(projectId, org).first<{baseline_sha:string|null;organization_id:string}>();
     if (!project) return json({error:"NOT_FOUND"},404);
     await env.DB.batch([
-      env.DB.prepare("INSERT INTO tasks (id,organization_id,project_id,task_key,title,description,priority,baseline_sha,acceptance_criteria) VALUES (?,?,?,?,?,?,?,?,?)")
-        .bind(taskId, org, projectId, taskKey, title, description, Number.isInteger(data.priority) ? data.priority : 3, typeof data.baseline_sha === "string" ? data.baseline_sha : project.baseline_sha, JSON.stringify(Array.isArray(data.acceptance_criteria) ? data.acceptance_criteria : [])),
+      env.DB.prepare("INSERT INTO tasks (id,organization_id,project_id,task_key,title,description,priority,baseline_sha,acceptance_criteria,assigned_agent_id) VALUES (?,?,?,?,?,?,?,?,?,?)")
+        .bind(taskId, org, projectId, taskKey, title, description, Number.isInteger(data.priority) ? data.priority : 3, typeof data.baseline_sha === "string" ? data.baseline_sha : project.baseline_sha, JSON.stringify(Array.isArray(data.acceptance_criteria) ? data.acceptance_criteria : []), assignedAgentId),
       env.DB.prepare("INSERT INTO audit_events (id,organization_id,actor_type,actor_id,action,resource_type,resource_id,metadata_json) VALUES (?,?, 'agent',?,'task.created','task',?, '{}')").bind(id(),org,actor.id,taskId)
     ]);
     return json({ id: taskId, task_key: taskKey, title, status: "READY" }, 201);
