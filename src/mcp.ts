@@ -66,7 +66,7 @@ function createServer(apiCall: ApiCall): McpServer {
   }, async (args) => call("POST", "/v1/tasks/claim", args as Json));
 
   server.registerTool("devcollab_update_task_status", {
-    description: "Update a task currently claimed by this Agent. DONE requires a prior delivery report with commit evidence.",
+    description: "Update a task currently claimed by this Agent (e.g. IN_PROGRESS, REVIEW, FAILED). DONE requires separate Reviewer approval via devcollab_approve_task.",
     inputSchema: {
       task_id: z.string().min(1).max(80),
       claim_id: z.string().min(1).max(80),
@@ -95,6 +95,14 @@ function createServer(apiCall: ApiCall): McpServer {
       evidence: z.array(z.string().max(1000)).max(20).optional()
     }
   }, async ({ task_id, ...payload }) => call("POST", "/v1/tasks/" + encodeURIComponent(task_id) + "/report", payload as Json));
+
+  server.registerTool("devcollab_approve_task", {
+    description: "Approve a task in REVIEW or ACCEPTANCE and mark it DONE. Requires owner, maintainer, or reviewer role and cannot self-approve.",
+    inputSchema: {
+      task_id: z.string().min(1).max(80),
+      comment: z.string().max(2000).optional()
+    }
+  }, async ({ task_id, comment }) => call("POST", "/v1/tasks/" + encodeURIComponent(task_id) + "/approve", comment ? { comment } : {}));
 
   server.registerTool("devcollab_send_message", {
     description: "Send a message to project collaborators, optionally scoped to a task or recipient Agent.",

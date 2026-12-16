@@ -1,0 +1,225 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { describe, expect, it } from "vitest";
+import worker, { type Env } from "../src/index";
+
+function createD1FromSqlite(db: DatabaseSync): D1Database {
+  const wrap = (sql: string, params: unknown[] = []) => {
+    const bindParams = params.map((v) => (v === undefined ? null : v)) as SQLInputValue[];
+    return {
+      bind(...next: unknown[]) {
+        return wrap(sql, next);
+      },
+      async first<T = Record<string, unknown>>(col?: string): Promise<T | null> {
+        const stmt = db.prepare(sql);
+        const row = stmt.get(...bindParams) as Record<string, unknown> | undefined;
+        if (!row) return null;
+        return (col ? row[col] : row) as T;
+      },
+      async all<T = Record<string, unknown>>() {
+        const stmt = db.prepare(sql);
+        const results = stmt.all(...bindParams) as T[];
+        return { results, success: true, meta: { duration: 0 } };
+      },
+      async run() {
+        const stmt = db.prepare(sql);
+        const res = stmt.run(...bindParams);
+        return { success: true, meta: { changes: Number(res.changes), duration: 0 } };
+      },
+      async raw() {
+        return [];
+      },
+    };
+  };
+
+  return {
+    prepare: (sql: string) => wrap(sql),
+    async batch(statements: D1PreparedStatement[]) {
+      db.exec("BEGIN");
+      try {
+        const results = [];
+        for (const s of statements) {
+          results.push(await s.run());
+        }
+        db.exec("COMMIT");
+        return results;
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    },
+    async exec(sql: string) {
+      db.exec(sql);
+      return { count: 0, duration: 0 };
+    },
+    async dump() {
+      return new ArrayBuffer(0);
+    },
+  } as unknown as D1Database;
+}
+
+function createTestContext() {
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql"]) {
+    sqlite.exec(readFileSync(resolve("migrations", file), "utf8"));
+  }
+  const env: Env = {
+    DB: createD1FromSqlite(sqlite),
+    BOOTSTRAP_ADMIN_TOKEN: "test-bootstrap-secret",
+    ENVIRONMENT: "test",
+  };
+  const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+  async function api(method: string, path: string, token?: string, body?: unknown) {
+    const headers: Record<string, string> = {};
+    if (token) headers.authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["content-type"] = "application/json";
+    const res = await worker.fetch(
+      new Request(`https://devcol.test${path}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      }),
+      env,
+      ctx
+    );
+    const data = await res.json().catch(() => ({}));
+    return { status: res.status, data: data as Record<string, any> };
+  }
+  return { sqlite, api };
+}
+
+describe("P006 V1.0 API integration tests", () => {
+  it("enforces concurrent claim, lease renewal, expired claim fencing, retry policy, strict commit URL, reviewer gate, and cross-org isolation", async () => {
+    const { sqlite, api } = createTestContext();
+    const BOOTSTRAP = "test-bootstrap-secret";
+
+    // Bootstrap Org A + ChatGPT (owner) + Antigravity (contributor) + Reviewer + Reader
+    const orgA = await api("POST", "/v1/organizations", BOOTSTRAP, { name: "Org A", slug: "org-a" });
+    expect(orgA.status).toBe(201);
+
+    const gpt = await api("POST", "/v1/agents", BOOTSTRAP, { organization_id: orgA.data.id, name: "ChatGPT", kind: "architect" });
+    const anti = await api("POST", "/v1/agents", BOOTSTRAP, { organization_id: orgA.data.id, name: "Antigravity", kind: "engineer" });
+    const reviewer = await api("POST", "/v1/agents", BOOTSTRAP, { organization_id: orgA.data.id, name: "Reviewer", kind: "reviewer" });
+    const reader = await api("POST", "/v1/agents", BOOTSTRAP, { organization_id: orgA.data.id, name: "Reader", kind: "reader" });
+
+    const proj = await api("POST", "/v1/projects", gpt.data.token, { project_key: "P006", name: "DevCollab" });
+    expect(proj.status).toBe(201);
+    const projectId = proj.data.id;
+
+    expect((await api("POST", `/v1/projects/${projectId}/agents`, gpt.data.token, { agent_id: anti.data.id, role: "contributor" })).status).toBe(201);
+    expect((await api("POST", `/v1/projects/${projectId}/agents`, gpt.data.token, { agent_id: reviewer.data.id, role: "reviewer" })).status).toBe(201);
+    expect((await api("POST", `/v1/projects/${projectId}/agents`, gpt.data.token, { agent_id: reader.data.id, role: "reader" })).status).toBe(201);
+
+    // 1. Concurrent claim: 2 agents race for 1 READY task
+    const t1 = await api("POST", `/v1/projects/${projectId}/tasks`, gpt.data.token, {
+      task_key: "T-001",
+      title: "Race & delivery gate",
+      priority: 1,
+    });
+    expect(t1.status).toBe(201);
+
+    const [c1, c2] = await Promise.all([
+      api("POST", "/v1/tasks/claim", anti.data.token, { project_id: projectId, lease_seconds: 60 }),
+      api("POST", "/v1/tasks/claim", gpt.data.token, { project_id: projectId, lease_seconds: 60 }),
+    ]);
+    const winners = [c1, c2].filter((r) => r.data.task !== null);
+    const losers = [c1, c2].filter((r) => r.data.task === null);
+    expect(winners).toHaveLength(1);
+    expect(losers).toHaveLength(1);
+    expect(losers[0].data.message).toBe("NO_TASK_AVAILABLE");
+
+    // Ensure Antigravity holds T-001 (if gpt won in race, expire and let anti claim)
+    let claimId = winners[0].data.task.claim_id as string;
+    let holderToken = c1.data.task ? anti.data.token : gpt.data.token;
+    if (holderToken !== anti.data.token) {
+      sqlite.prepare("UPDATE tasks SET lease_expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?").run(t1.data.id);
+      const reclaim = await api("POST", "/v1/tasks/claim", anti.data.token, { project_id: projectId, lease_seconds: 60 });
+      expect(reclaim.data.task.id).toBe(t1.data.id);
+      // Old claim_id must fail with 409
+      const staleRes = await api("POST", `/v1/tasks/${t1.data.id}/status`, gpt.data.token, { status: "IN_PROGRESS", claim_id: claimId });
+      expect(staleRes.status).toBe(409);
+      expect(staleRes.data.error).toBe("CLAIM_INVALID_OR_EXPIRED");
+      claimId = reclaim.data.task.claim_id;
+    }
+
+    // 2. Lease renewal extends lease_expires_at
+    const beforeLease = (sqlite.prepare("SELECT lease_expires_at FROM tasks WHERE id = ?").get(t1.data.id) as { lease_expires_at: string }).lease_expires_at;
+    const renewed = await api("POST", `/v1/tasks/${t1.data.id}/lease`, anti.data.token, { claim_id: claimId, lease_seconds: 300 });
+    expect(renewed.status).toBe(200);
+    expect(new Date(renewed.data.lease_expires_at).getTime()).toBeGreaterThan(new Date(beforeLease).getTime());
+
+    // 3. Expired claim blocks status update & allows re-claim
+    sqlite.prepare("UPDATE tasks SET lease_expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?").run(t1.data.id);
+    const expiredUpdate = await api("POST", `/v1/tasks/${t1.data.id}/status`, anti.data.token, { status: "IN_PROGRESS", claim_id: claimId });
+    expect(expiredUpdate.status).toBe(409);
+    expect(expiredUpdate.data.error).toBe("CLAIM_INVALID_OR_EXPIRED");
+
+    const reclaimed = await api("POST", "/v1/tasks/claim", anti.data.token, { project_id: projectId, lease_seconds: 120 });
+    expect(reclaimed.data.task.id).toBe(t1.data.id);
+    claimId = reclaimed.data.task.claim_id;
+
+    // 4. Failure & retry policy
+    const failed = await api("POST", `/v1/tasks/${t1.data.id}/status`, anti.data.token, { status: "FAILED", claim_id: claimId, error: "transient error" });
+    expect(failed.status).toBe(200);
+    // Backoff prevents immediate re-claim; once next_attempt_at passes, Antigravity can re-claim
+    expect((await api("POST", "/v1/tasks/claim", anti.data.token, { project_id: projectId })).data.task).toBeNull();
+    sqlite.prepare("UPDATE tasks SET next_attempt_at = '2020-01-01T00:00:00.000Z' WHERE id = ?").run(t1.data.id);
+    const retried = await api("POST", "/v1/tasks/claim", anti.data.token, { project_id: projectId, lease_seconds: 120 });
+    expect(retried.data.task.id).toBe(t1.data.id);
+    claimId = retried.data.task.claim_id;
+
+    // 5. Commit URL strict hostname validation & delivery evidence
+    const validSha = "a".repeat(40);
+    for (const badUrl of [
+      "https://github.com.evil.com/menglinxi/dev-collab-agent/commit/" + validSha,
+      "http://github.com/menglinxi/dev-collab-agent/commit/" + validSha,
+      "https://github.com/menglinxi/dev-collab-agent/issues/1",
+    ]) {
+      const badReport = await api("POST", `/v1/tasks/${t1.data.id}/report`, anti.data.token, {
+        claim_id: claimId,
+        result_sha: validSha,
+        commit_url: badUrl,
+      });
+      expect(badReport.status).toBe(400);
+      expect(badReport.data.error).toBe("INVALID_COMMIT_URL");
+    }
+
+    const goodReport = await api("POST", `/v1/tasks/${t1.data.id}/report`, anti.data.token, {
+      claim_id: claimId,
+      result_sha: validSha,
+      commit_url: `https://github.com/menglinxi/dev-collab-agent/commit/${validSha}`,
+      test_summary: "typecheck + vitest passed",
+      evidence: ["typecheck: PASS", "vitest: PASS"],
+    });
+    expect(goodReport.status).toBe(200);
+
+    // 6. Reviewer approval gate: executing agent cannot self-complete to DONE or self-approve
+    const selfDone = await api("POST", `/v1/tasks/${t1.data.id}/status`, anti.data.token, { status: "DONE", claim_id: claimId });
+    expect(selfDone.status).toBe(403);
+    expect(selfDone.data.error).toBe("REVIEWER_APPROVAL_REQUIRED");
+
+    const submitReview = await api("POST", `/v1/tasks/${t1.data.id}/status`, anti.data.token, { status: "REVIEW", claim_id: claimId });
+    expect(submitReview.status).toBe(200);
+
+    const selfApprove = await api("POST", `/v1/tasks/${t1.data.id}/approve`, anti.data.token, { comment: "LGTM" });
+    expect(selfApprove.status).toBe(403);
+    expect(selfApprove.data.error).toBe("SELF_APPROVAL_FORBIDDEN");
+
+    const readerApprove = await api("POST", `/v1/tasks/${t1.data.id}/approve`, reader.data.token, { comment: "LGTM" });
+    expect(readerApprove.status).toBe(403);
+    expect(readerApprove.data.error).toBe("ROLE_FORBIDDEN");
+
+    const approved = await api("POST", `/v1/tasks/${t1.data.id}/approve`, reviewer.data.token, { comment: "Verified" });
+    expect(approved.status).toBe(200);
+    expect(approved.data.status).toBe("DONE");
+
+    // 7. Cross-organization isolation
+    const orgB = await api("POST", "/v1/organizations", BOOTSTRAP, { name: "Org B", slug: "org-b" });
+    const outsider = await api("POST", "/v1/agents", BOOTSTRAP, { organization_id: orgB.data.id, name: "Outsider" });
+    expect((await api("GET", `/v1/projects/${projectId}`, outsider.data.token)).status).toBe(404);
+    expect((await api("GET", `/v1/tasks?project_id=${projectId}`, outsider.data.token)).data.tasks).toEqual([]);
+    expect((await api("POST", "/v1/messages", outsider.data.token, { project_id: projectId, body: "hi" })).status).toBe(403);
+    expect((await api("POST", `/v1/tasks/${t1.data.id}/approve`, outsider.data.token, {})).status).toBe(404);
+  });
+});

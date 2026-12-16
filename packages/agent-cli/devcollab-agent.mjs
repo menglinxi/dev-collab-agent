@@ -77,8 +77,8 @@ async function runTask(task) {
       test_summary: result.test_summary || "Not provided by executor",
       evidence: Array.isArray(result.evidence) ? result.evidence : []
     });
-    await api(taskPath + "/status", "POST", { claim_id: task.claim_id, status: "DONE" });
-    console.log(JSON.stringify({ event: "task_done", task_id: task.id, result_sha: result.result_sha }));
+    await api(taskPath + "/status", "POST", { claim_id: task.claim_id, status: "REVIEW" });
+    console.log(JSON.stringify({ event: "task_submitted_for_review", task_id: task.id, result_sha: result.result_sha }));
   } catch (error) {
     if (!controller.signal.aborted && !leaseLost) {
       try {
