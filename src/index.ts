@@ -146,7 +146,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
           Number.isSafeInteger(data.context_window_tokens) ? data.context_window_tokens : null, packetJson),
       ...(taskId ? [env.DB.prepare("UPDATE tasks SET claimed_session_id=?,claim_id=?,lease_expires_at=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>?")
         .bind(toSessionId, nextClaimId, leaseExpires, timestamp, taskId, org, actor.id, fromSessionId, claimId, timestamp)] : []),
-      env.DB.prepare("UPDATE agent_sessions SET status='closed',closed_at=?,last_seen_at=? WHERE id=? AND status='active'").bind(timestamp, timestamp, fromSessionId)
+      env.DB.prepare("UPDATE agent_sessions SET status='closed',closed_at=?,last_seen_at=? WHERE id=? AND status='active' AND (? IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id=? AND claimed_session_id=? AND claim_id=?))").bind(timestamp, timestamp, fromSessionId, taskId, taskId, toSessionId, nextClaimId)
     ];
     const results = await env.DB.batch(statements);
     if (taskId && !results[2]?.meta?.changes) {
