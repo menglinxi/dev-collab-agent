@@ -17,6 +17,31 @@ function createServer(apiCall: ApiCall): McpServer {
     };
   }
 
+  server.registerTool("devcollab_create_session", {
+    description: "Create a persistent conversation session scoped to one project and the authenticated Agent. Keep the returned session_id for all work in this conversation.",
+    inputSchema: { project_id: z.string().min(1).max(80), label: z.string().max(160).optional() }
+  }, async (args) => call("POST", "/v1/sessions", args as Json));
+
+  server.registerTool("devcollab_list_sessions", {
+    description: "List this Agent's sessions in a project so a conversation can recover its existing session.",
+    inputSchema: { project_id: z.string().min(1).max(80) }
+  }, async ({ project_id }) => call("GET", "/v1/sessions?project_id=" + encodeURIComponent(project_id)));
+
+  server.registerTool("devcollab_resume_session", {
+    description: "Resume an existing non-closed session owned by this Agent.",
+    inputSchema: { session_id: z.string().min(1).max(80) }
+  }, async ({ session_id }) => call("POST", "/v1/sessions/" + encodeURIComponent(session_id) + "/resume", {}));
+
+  server.registerTool("devcollab_heartbeat_session", {
+    description: "Refresh the active session heartbeat.",
+    inputSchema: { session_id: z.string().min(1).max(80) }
+  }, async ({ session_id }) => call("POST", "/v1/sessions/" + encodeURIComponent(session_id) + "/heartbeat", {}));
+
+  server.registerTool("devcollab_close_session", {
+    description: "Close a session and immediately expire its active task leases.",
+    inputSchema: { session_id: z.string().min(1).max(80) }
+  }, async ({ session_id }) => call("POST", "/v1/sessions/" + encodeURIComponent(session_id) + "/close", {}));
+
   server.registerTool("devcollab_list_projects", {
     description: "List projects accessible to the authenticated DevCollab Agent.",
     inputSchema: {}
@@ -61,6 +86,7 @@ function createServer(apiCall: ApiCall): McpServer {
     description: "Atomically claim the next available task in a project. Returns a claim_id fencing token and lease expiry.",
     inputSchema: {
       project_id: z.string().min(1).max(80),
+      session_id: z.string().min(1).max(80),
       lease_seconds: z.number().int().min(30).max(900).optional()
     }
   }, async (args) => call("POST", "/v1/tasks/claim", args as Json));
@@ -70,6 +96,7 @@ function createServer(apiCall: ApiCall): McpServer {
     inputSchema: {
       task_id: z.string().min(1).max(80),
       claim_id: z.string().min(1).max(80),
+      session_id: z.string().min(1).max(80),
       status: z.enum(["IN_PROGRESS", "REVIEW", "ACCEPTANCE", "DONE", "BLOCKED", "FAILED", "CANCELLED"]),
       result_sha: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i).optional()
     }
@@ -80,6 +107,7 @@ function createServer(apiCall: ApiCall): McpServer {
     inputSchema: {
       task_id: z.string().min(1).max(80),
       claim_id: z.string().min(1).max(80),
+      session_id: z.string().min(1).max(80),
       lease_seconds: z.number().int().min(30).max(900).optional()
     }
   }, async ({ task_id, ...payload }) => call("POST", "/v1/tasks/" + encodeURIComponent(task_id) + "/lease", payload as Json));
@@ -89,6 +117,7 @@ function createServer(apiCall: ApiCall): McpServer {
     inputSchema: {
       task_id: z.string().min(1).max(80),
       claim_id: z.string().min(1).max(80),
+      session_id: z.string().min(1).max(80),
       result_sha: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i),
       commit_url: z.string().url().optional(),
       test_summary: z.string().max(4000).optional(),
@@ -109,6 +138,8 @@ function createServer(apiCall: ApiCall): McpServer {
     inputSchema: {
       project_id: z.string().min(1).max(80),
       body: z.string().min(1).max(20000),
+      session_id: z.string().max(80).optional(),
+      recipient_session_id: z.string().max(80).optional(),
       task_id: z.string().max(80).optional(),
       recipient_agent_id: z.string().max(80).optional()
     }
