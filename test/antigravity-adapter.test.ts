@@ -14,6 +14,7 @@ import {
 } from "../packages/antigravity-adapter/checkpoint.mjs";
 import { handleSessionStartHook } from "../packages/antigravity-adapter/session-start-hook.mjs";
 import { handleStopHook } from "../packages/antigravity-adapter/stop-handoff-hook.mjs";
+import { executeClaimedTask } from "../packages/agent-cli/runner-core.mjs";
 
 function createD1(db: DatabaseSync): D1Database {
   const wrap = (sql: string, params: unknown[] = []) => {
@@ -361,5 +362,59 @@ describe("Antigravity Host Adapter & Checkpoint", () => {
 
     expect(() => tracker.update({ stage: "in_progress" })).toThrow("CHECKPOINT_PERSISTENCE_FAILED");
     expect(tracker.isFailed()).toBe(true);
+  });
+
+  it("P2: runner aborts and never calls /report or /handoff when checkpoint save fails mid-task", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "devcollab-p2-runner-"));
+    tempDirs.push(stateDir);
+    const { callWorker, anti, proj, sess, claim } = await setupWorkerAndTask();
+
+    const apiCalls: Array<{ method: string; path: string; payload?: unknown }> = [];
+    const runnerApi = async (path: string, method = "GET", payload?: unknown) => {
+      apiCalls.push({ method, path, payload });
+      const res = await callWorker(`https://devcol.test${path}`, {
+        method,
+        headers: { authorization: `Bearer ${anti.token}`, ...(payload ? { "content-type": "application/json" } : {}) },
+        body: payload ? JSON.stringify(payload) : undefined,
+      });
+      const data = await res.json().catch(() => ({})) as Record<string, any>;
+      if (!res.ok) throw new Error(data.error || `HTTP_${res.status}`);
+      return data;
+    };
+
+    let saveCount = 0;
+    let executorReachedDelivery = false;
+    const result = await executeClaimedTask(claim.task, {
+      api: runnerApi,
+      server: "https://devcol.test",
+      token: anti.token,
+      project: proj.id,
+      sessionId: sess.id,
+      stateDir,
+      repoDir: process.cwd(),
+      saveCheckpointFn: (dir: string, cp: any) => {
+        saveCount++;
+        // Allow initial 'claimed' and 'in_progress' saves, then fail mid-task
+        if (saveCount >= 3) throw new Error("ENOSPC: disk full");
+        return saveCheckpoint(dir, cp);
+      },
+      executeTask: async (_t: any, ctx: any) => {
+        ctx.saveCheckpoint({ stage: "step_2", completed: ["step 1"] });
+        // Must throw above and never reach handoff or delivery below
+        await ctx.requestContextHandoff({ used_tokens: 180, window_tokens: 200, packet: { ok: true } });
+        executorReachedDelivery = true;
+        return {
+          result_sha: "a".repeat(40),
+          commit_url: `https://github.com/menglinxi/dev-collab-agent/commit/${"a".repeat(40)}`,
+        };
+      },
+    });
+
+    expect(result.status).toBe("failed");
+    expect(result.reason).toContain("CHECKPOINT_PERSISTENCE_FAILED");
+    expect(executorReachedDelivery).toBe(false);
+    expect(apiCalls.some((c) => c.path.endsWith("/report"))).toBe(false);
+    expect(apiCalls.some((c) => c.path.endsWith("/handoff"))).toBe(false);
+    expect(apiCalls.some((c) => c.path.endsWith("/status") && (c.payload as any)?.status === "FAILED")).toBe(true);
   });
 });
