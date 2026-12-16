@@ -162,6 +162,10 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (!allowed.includes(status)) return json({error:"INVALID_STATUS"},400);
     const claimId = requireString(data.claim_id, "claim_id", 80);
     const resultSha = typeof data.result_sha === "string" ? data.result_sha : null;
+    if (status === "DONE") {
+      const delivery = await env.DB.prepare("SELECT result_sha,commit_url FROM tasks WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claim_id=? AND lease_expires_at>?").bind(taskStatus[1], org, actor.id, claimId, now()).first();
+      if (!delivery || !(delivery as {result_sha?:string|null}).result_sha || !(delivery as {commit_url?:string|null}).commit_url) return json({ error: "DELIVERY_EVIDENCE_REQUIRED" }, 409);
+    }
     const result = await env.DB.prepare("UPDATE tasks SET status=?,result_sha=COALESCE(?,result_sha),updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claim_id=? AND lease_expires_at>?")
       .bind(status,resultSha,now(),taskStatus[1],org,actor.id,claimId,now()).run();
     if (!result.meta.changes) return json({error:"CLAIM_INVALID_OR_EXPIRED"},409);
