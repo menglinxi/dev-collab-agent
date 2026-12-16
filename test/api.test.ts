@@ -302,9 +302,10 @@ describe("P006 V1.0 API integration tests", () => {
     const rows = sqlite.prepare("SELECT id,claimed_session_id FROM tasks WHERE project_id=?").all(projectId) as Array<{id:string;claimed_session_id:string}>;
     expect(rows).toHaveLength(10);
     expect(new Set(rows.map((row) => row.claimed_session_id)).size).toBe(10);
-    for (const claim of claims) {
-      const row = rows.find((item) => item.id === claim.data.task.id);
-      expect(row?.claimed_session_id).toBe(claims.find((item) => item.data.task.id === row?.id) ? row?.claimed_session_id : null);
+    for (let i = 0; i < claims.length; i++) {
+      const row = rows.find((item) => item.id === claims[i].data.task.id);
+      expect(row?.claimed_session_id).toBe(sessions[i]);
+      expect(claims[i].data.task.claimed_session_id).toBe(sessions[i]);
     }
   });
 
