@@ -96,7 +96,7 @@ function createTestContext() {
 
 describe("P006 V1.0 API integration tests", () => {
   it("enforces concurrent claim, lease renewal, expired claim fencing, retry policy, strict commit URL, reviewer gate, and cross-org isolation", async () => {
-    const { sqlite, api } = createTestContext();
+    const { sqlite, api, sessionByToken } = createTestContext();
     const BOOTSTRAP = "test-bootstrap-secret";
 
     // Bootstrap Org A + ChatGPT (owner) + Antigravity (contributor) + Reviewer + Reader
@@ -268,7 +268,7 @@ describe("P006 V1.0 API integration tests", () => {
     const orgB = await api("POST", "/v1/organizations", BOOTSTRAP, { name: "Org B", slug: "org-b" });
     const outsider = await api("POST", "/v1/agents", BOOTSTRAP, { organization_id: orgB.data.id, name: "Outsider" });
     expect((await api("GET", `/v1/projects/${projectId}`, outsider.data.token)).status).toBe(404);
-    expect((await api("GET", `/v1/tasks?project_id=${projectId}`, outsider.data.token)).data.tasks).toEqual([]);
+    expect((await api("GET", `/v1/tasks?project_id=${projectId}`, outsider.data.token)).status).toBe(403);
     expect((await api("POST", "/v1/messages", outsider.data.token, { project_id: projectId, body: "hi" })).status).toBe(403);
     expect((await api("POST", `/v1/tasks/${t1.data.id}/approve`, outsider.data.token, {})).status).toBe(404);
   });
