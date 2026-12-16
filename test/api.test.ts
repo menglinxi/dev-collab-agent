@@ -338,6 +338,18 @@ describe("P006 V1.0 API integration tests", () => {
     expect(handed.data.session_id).toBeTruthy();
     expect(handed.data.session_id).not.toBe(source.data.id);
     expect(handed.data.claim_id).not.toBe(claim.data.task.claim_id);
+    // Simulate a lost HTTP response followed by a Stop-hook retry. The original
+    // successor and fencing token must be returned; no second session is created.
+    const replay = await api("POST", `/v1/sessions/${source.data.id}/handoff`, agent.data.token, {
+      reason: "context_threshold", context_used_tokens: 150000, context_window_tokens: 200000,
+      task_id: task.data.id, claim_id: claim.data.task.claim_id, packet
+    });
+    expect(replay.status).toBe(200);
+    expect(replay.data.idempotent_replay).toBe(true);
+    expect(replay.data.handoff_id).toBe(handed.data.handoff_id);
+    expect(replay.data.session_id).toBe(handed.data.session_id);
+    expect(replay.data.claim_id).toBe(handed.data.claim_id);
+    expect(sqlite.prepare("SELECT count(*) as count FROM agent_sessions WHERE project_id=?").get(projectId)).toEqual({ count: 2 });
     const sourceRow = sqlite.prepare("SELECT status FROM agent_sessions WHERE id=?").get(source.data.id) as { status: string };
     const successorRow = sqlite.prepare("SELECT status FROM agent_sessions WHERE id=?").get(handed.data.session_id) as { status: string };
     const taskRow = sqlite.prepare("SELECT claimed_session_id,claim_id FROM tasks WHERE id=?").get(task.data.id) as { claimed_session_id: string; claim_id: string };
