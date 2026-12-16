@@ -66,8 +66,8 @@ function createServer(apiCall: ApiCall): McpServer {
 
   server.registerTool("devcollab_list_tasks", {
     description: "List tasks in a project the authenticated Agent can access.",
-    inputSchema: { project_id: z.string().min(1).max(80) }
-  }, async ({ project_id }) => call("GET", "/v1/tasks?project_id=" + encodeURIComponent(project_id)));
+    inputSchema: { project_id: z.string().min(1).max(80), session_id: z.string().min(1).max(80) }
+  }, async ({ project_id, session_id }) => call("GET", "/v1/tasks?project_id=" + encodeURIComponent(project_id) + "&session_id=" + encodeURIComponent(session_id)));
 
   server.registerTool("devcollab_create_task", {
     description: "Create a task in an accessible project.",
@@ -147,8 +147,8 @@ function createServer(apiCall: ApiCall): McpServer {
 
   server.registerTool("devcollab_list_messages", {
     description: "List messages visible to the authenticated Agent in a project.",
-    inputSchema: { project_id: z.string().min(1).max(80) }
-  }, async ({ project_id }) => call("GET", "/v1/messages?project_id=" + encodeURIComponent(project_id)));
+    inputSchema: { project_id: z.string().min(1).max(80), session_id: z.string().min(1).max(80) }
+  }, async ({ project_id, session_id }) => call("GET", "/v1/messages?project_id=" + encodeURIComponent(project_id) + "&session_id=" + encodeURIComponent(session_id)));
 
   server.registerTool("devcollab_add_project_agent", {
     description: "Add an active Agent to a project. Requires owner or maintainer role in that project.",
