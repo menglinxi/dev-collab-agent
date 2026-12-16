@@ -1,0 +1,110 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+export function getDefaultStateDir(baseDir = process.cwd()) {
+  return join(baseDir, ".devcollab-state");
+}
+
+function safeFileKey(id) {
+  return String(id || "unknown").replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+export function captureGitState(repoDir) {
+  try {
+    const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: repoDir, encoding: "utf8" }).trim();
+    const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf8" }).trim();
+    const status = execFileSync("git", ["status", "--short"], { cwd: repoDir, encoding: "utf8" }).trim();
+    return {
+      branch,
+      commit,
+      working_tree_clean: status.length === 0,
+      status_summary: status || "clean",
+    };
+  } catch (error) {
+    return {
+      branch: "unknown",
+      commit: "unknown",
+      working_tree_clean: false,
+      status_summary: `git_unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+export function saveCheckpoint(stateDir, checkpoint) {
+  if (!checkpoint || !checkpoint.conversation_id) {
+    throw new Error("CHECKPOINT_CONVERSATION_ID_REQUIRED");
+  }
+  mkdirSync(stateDir, { recursive: true });
+  const record = {
+    conversation_id: checkpoint.conversation_id,
+    server_url: checkpoint.server_url || "",
+    project_id: checkpoint.project_id || "",
+    session_id: checkpoint.session_id || "",
+    task_id: checkpoint.task_id || null,
+    claim_id: checkpoint.claim_id || null,
+    goal: checkpoint.goal || "",
+    stage: checkpoint.stage || "in_progress",
+    completed: Array.isArray(checkpoint.completed) ? checkpoint.completed : [],
+    pending: Array.isArray(checkpoint.pending) ? checkpoint.pending : [],
+    decisions_and_constraints: Array.isArray(checkpoint.decisions_and_constraints) ? checkpoint.decisions_and_constraints : [],
+    git: checkpoint.git || (checkpoint.repo_dir ? captureGitState(checkpoint.repo_dir) : { branch: "unknown", commit: "unknown", working_tree_clean: false, status_summary: "not_captured" }),
+    tests: checkpoint.tests || { command: "not_run", status: "pending", summary: "" },
+    last_error: checkpoint.last_error || null,
+    next_action: checkpoint.next_action || "",
+    handoff_id: checkpoint.handoff_id || null,
+    updated_at: new Date().toISOString(),
+  };
+  const filePath = join(stateDir, `checkpoint-${safeFileKey(record.conversation_id)}.json`);
+  writeFileSync(filePath, JSON.stringify(record, null, 2), "utf8");
+  return record;
+}
+
+export function loadCheckpoint(stateDir, conversationId) {
+  const filePath = join(stateDir, `checkpoint-${safeFileKey(conversationId)}.json`);
+  if (!existsSync(filePath)) return null;
+  return JSON.parse(readFileSync(filePath, "utf8"));
+}
+
+export function loadHandoffState(stateDir, conversationId) {
+  const filePath = join(stateDir, `handoff-${safeFileKey(conversationId)}.json`);
+  if (!existsSync(filePath)) return null;
+  return JSON.parse(readFileSync(filePath, "utf8"));
+}
+
+export function saveHandoffState(stateDir, conversationId, state) {
+  mkdirSync(stateDir, { recursive: true });
+  const filePath = join(stateDir, `handoff-${safeFileKey(conversationId)}.json`);
+  writeFileSync(filePath, JSON.stringify({ ...state, updated_at: new Date().toISOString() }, null, 2), "utf8");
+}
+
+export function buildRecoveryPrompt(checkpoint, handoff) {
+  return [
+    "DevCollab 自动会话交接恢复指令（请立即接管并继续执行）：",
+    "",
+    `- DevCollab Server: ${checkpoint.server_url}`,
+    `- Project ID: ${checkpoint.project_id}`,
+    `- Successor Session ID: ${handoff.session_id}`,
+    `- Handoff ID: ${handoff.handoff_id}`,
+    `- Task ID: ${handoff.task_id ?? checkpoint.task_id ?? "none"}`,
+    `- New Claim ID: ${handoff.claim_id ?? "none"}`,
+    "",
+    "### 原任务目标与约束",
+    `- 目标: ${checkpoint.goal || "(未填写)"}`,
+    `- 约束: ${(checkpoint.decisions_and_constraints || []).join("; ") || "(无)"}`,
+    "",
+    "### 进度与工作区状态",
+    `- 当前阶段: ${checkpoint.stage}`,
+    `- 已完成: ${(checkpoint.completed || []).join("; ") || "(无)"}`,
+    `- 未完成: ${(checkpoint.pending || []).join("; ") || "(无)"}`,
+    `- Git 分支: ${checkpoint.git?.branch || "unknown"}`,
+    `- 最新 Commit: ${checkpoint.git?.commit || "unknown"}`,
+    `- 工作区状态: ${checkpoint.git?.status_summary || "unknown"}`,
+    `- 测试结果: ${checkpoint.tests?.command || "none"} -> ${checkpoint.tests?.status || "unknown"} (${checkpoint.tests?.summary || ""})`,
+    `- 最近错误: ${checkpoint.last_error || "none"}`,
+    "",
+    "### 下一步动作",
+    `1. 先调用 GET /v1/handoffs/${handoff.handoff_id}（或 MCP devcollab_get_handoff）消费交接包，并发送 session heartbeat（session_id: ${handoff.session_id}）。`,
+    `2. 使用新 Claim ID（${handoff.claim_id ?? "none"}）与新 Session ID（${handoff.session_id}）继续执行：${checkpoint.next_action || "完成剩余任务并提交 GitHub 证据"}。`,
+  ].join("\n");
+}
