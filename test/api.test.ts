@@ -74,7 +74,7 @@ function createTestContext() {
   async function api(method: string, path: string, token?: string, body?: unknown) {
     if (token && body && typeof body === "object" && !Array.isArray(body) &&
         (path === "/v1/tasks/claim" || /^\/v1\/tasks\/[^/]+\/(status|lease|report)$/.test(path))) {
-      body = { ...(body as Record<string, unknown>), session_id: sessionByToken.get(token) };
+      body = { ...(body as Record<string, unknown>), session_id: (body as Record<string, unknown>).session_id ?? sessionByToken.get(token) };
     }
     const headers: Record<string, string> = {};
     if (token) headers.authorization = `Bearer ${token}`;
@@ -120,6 +120,11 @@ describe("P006 V1.0 API integration tests", () => {
       expect(createdSession.status).toBe(201);
       sessionByToken.set(agent.data.token, createdSession.data.id);
     }
+
+    // A second conversation for the same Agent must remain a distinct session.
+    const secondGptSession = await api("POST", "/v1/sessions", gpt.data.token, { project_id: projectId, label: "ChatGPT second conversation" });
+    expect(secondGptSession.status).toBe(201);
+    expect(secondGptSession.data.id).not.toBe(sessionByToken.get(gpt.data.token));
 
     // 1. Concurrent claim: 2 agents race for 1 READY task
     const t1 = await api("POST", `/v1/projects/${projectId}/tasks`, gpt.data.token, {
@@ -233,6 +238,31 @@ describe("P006 V1.0 API integration tests", () => {
     expect(approveConflicts[0].data.error).toBe("TASK_NOT_IN_REVIEW");
     const approvedCount = (sqlite.prepare("SELECT count(*) as c FROM audit_events WHERE resource_id = ? AND action = 'task.approved'").get(t1.data.id) as { c: number }).c;
     expect(approvedCount).toBe(1);
+
+    // 7. Same-Agent cross-session fencing and session recovery.
+    const t2 = await api("POST", `/v1/projects/${projectId}/tasks`, gpt.data.token, {
+      task_key: "T-002",
+      title: "Session fencing",
+      assigned_agent_id: gpt.data.id,
+    });
+    expect(t2.status).toBe(201);
+    const gptClaim = await api("POST", "/v1/tasks/claim", gpt.data.token, { project_id: projectId });
+    expect(gptClaim.data.task.id).toBe(t2.data.id);
+    const wrongSessionUpdate = await api("POST", `/v1/tasks/${t2.data.id}/status`, gpt.data.token, {
+      status: "IN_PROGRESS",
+      claim_id: gptClaim.data.task.claim_id,
+      session_id: secondGptSession.data.id,
+    });
+    expect(wrongSessionUpdate.status).toBe(409);
+    expect(wrongSessionUpdate.data.error).toBe("CLAIM_INVALID_OR_EXPIRED");
+    const resume = await api("POST", `/v1/sessions/${sessionByToken.get(gpt.data.token)}/resume`, gpt.data.token, {});
+    expect(resume.status).toBe(200);
+    expect(resume.data.status).toBe("active");
+    const rightSessionUpdate = await api("POST", `/v1/tasks/${t2.data.id}/status`, gpt.data.token, {
+      status: "IN_PROGRESS",
+      claim_id: gptClaim.data.task.claim_id,
+    });
+    expect(rightSessionUpdate.status).toBe(200);
 
     // 7. Cross-organization isolation
     const orgB = await api("POST", "/v1/organizations", BOOTSTRAP, { name: "Org B", slug: "org-b" });
