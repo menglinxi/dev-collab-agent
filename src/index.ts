@@ -197,11 +197,13 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (request.method === "POST" && url.pathname === "/v1/tasks/claim") {
     const data = await body(request);
     const projectId = requireString(data.project_id, "project_id", 80);
+    const sessionId = requireString(data.session_id, "session_id", 80);
+    if (!(await requireActiveSession(env, actor, projectId, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 403);
     const leaseSeconds = clampLeaseSeconds(data.lease_seconds);
     const claimId = id();
     const expires = new Date(Date.now() + leaseSeconds * 1000).toISOString();
-    const row = await env.DB.prepare(`UPDATE tasks SET status='CLAIMED', claimed_by_agent_id=?, claim_id=?, lease_expires_at=?, updated_at=?, retry_count=retry_count+1, last_error=NULL WHERE id=(SELECT t.id FROM tasks t JOIN project_agents pa ON pa.project_id=t.project_id WHERE t.organization_id=? AND t.project_id=? AND pa.agent_id=? AND (t.assigned_agent_id IS NULL OR t.assigned_agent_id=?) AND ((t.status='READY' OR t.status IN ('CLAIMED','IN_PROGRESS','BLOCKED')) AND t.retry_count<t.max_attempts AND (t.status='READY' OR t.lease_expires_at < ?) OR (t.status='FAILED' AND t.retry_count<t.max_attempts AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=?))) ORDER BY t.priority ASC,t.created_at ASC LIMIT 1) RETURNING id,task_key,title,description,status,baseline_sha,claim_id,lease_expires_at,retry_count,max_attempts,last_error`)
-      .bind(actor.id, claimId, expires, now(), org, projectId, actor.id, actor.id, now(), now()).first();
+    const row = await env.DB.prepare(`UPDATE tasks SET status='CLAIMED', claimed_by_agent_id=?, claimed_session_id=?, claim_id=?, lease_expires_at=?, updated_at=?, retry_count=retry_count+1, last_error=NULL WHERE id=(SELECT t.id FROM tasks t JOIN project_agents pa ON pa.project_id=t.project_id WHERE t.organization_id=? AND t.project_id=? AND pa.agent_id=? AND (t.assigned_agent_id IS NULL OR t.assigned_agent_id=?) AND ((t.status='READY' OR t.status IN ('CLAIMED','IN_PROGRESS','BLOCKED')) AND t.retry_count<t.max_attempts AND (t.status='READY' OR t.lease_expires_at < ?) OR (t.status='FAILED' AND t.retry_count<t.max_attempts AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=?))) ORDER BY t.priority ASC,t.created_at ASC LIMIT 1) RETURNING id,task_key,title,description,status,baseline_sha,claim_id,lease_expires_at,retry_count,max_attempts,last_error`)
+      .bind(actor.id, sessionId, claimId, expires, now(), org, projectId, actor.id, actor.id, now(), now()).first();
     if (!row) return json({ task: null, message: "NO_TASK_AVAILABLE" });
     await audit(env, org, actor, "task.claimed", "task", String((row as {id:string}).id), { claim_id: claimId, lease_expires_at: expires });
     return json({ task: row });
@@ -214,14 +216,15 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const allowed = ["IN_PROGRESS","REVIEW","ACCEPTANCE","DONE","BLOCKED","FAILED","CANCELLED"];
     if (!allowed.includes(status)) return json({error:"INVALID_STATUS"},400);
     const claimId = requireString(data.claim_id, "claim_id", 80);
+    const sessionId = requireString(data.session_id, "session_id", 80);
     const resultSha = typeof data.result_sha === "string" ? data.result_sha : null;
     const nextAttemptAt = status === "FAILED" ? new Date(Date.now() + 15000).toISOString() : null;
     const failureReason = status === "FAILED" && typeof data.error === "string" ? data.error.slice(0, 2000) : null;
     if (status === "DONE") {
       return json({ error: "REVIEWER_APPROVAL_REQUIRED" }, 403);
     }
-    const result = await env.DB.prepare("UPDATE tasks SET status=?,result_sha=COALESCE(?,result_sha),next_attempt_at=CASE WHEN ?='FAILED' THEN ? ELSE next_attempt_at END,last_error=CASE WHEN ?='FAILED' THEN ? ELSE last_error END,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claim_id=? AND lease_expires_at>?")
-      .bind(status,resultSha,status,nextAttemptAt,status,failureReason,now(),taskStatus[1],org,actor.id,claimId,now()).run();
+    const result = await env.DB.prepare("UPDATE tasks SET status=?,result_sha=COALESCE(?,result_sha),next_attempt_at=CASE WHEN ?='FAILED' THEN ? ELSE next_attempt_at END,last_error=CASE WHEN ?='FAILED' THEN ? ELSE last_error END,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>?")
+      .bind(status,resultSha,status,nextAttemptAt,status,failureReason,now(),taskStatus[1],org,actor.id,sessionId,claimId,now()).run();
     if (!result.meta.changes) return json({error:"CLAIM_INVALID_OR_EXPIRED"},409);
     await audit(env,org,actor,"task.status_changed","task",taskStatus[1],{status,result_sha:resultSha});
     return json({ok:true,status});
@@ -299,9 +302,10 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (leaseMatch && request.method === "POST") {
     const data = await body(request);
     const claimId = requireString(data.claim_id, "claim_id", 80);
+    const sessionId = requireString(data.session_id, "session_id", 80);
     const leaseSeconds = Math.min(900, Math.max(30, Number(data.lease_seconds) || 180));
     const expires = new Date(Date.now() + leaseSeconds * 1000).toISOString();
-    const result = await env.DB.prepare("UPDATE tasks SET lease_expires_at=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claim_id=? AND lease_expires_at>? AND status IN ('CLAIMED','IN_PROGRESS','BLOCKED')").bind(expires, now(), leaseMatch[1], org, actor.id, claimId, now()).run();
+    const result = await env.DB.prepare("UPDATE tasks SET lease_expires_at=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>? AND status IN ('CLAIMED','IN_PROGRESS','BLOCKED')").bind(expires, now(), leaseMatch[1], org, actor.id, sessionId, claimId, now()).run();
     if (!result.meta.changes) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
     await audit(env, org, actor, "task.lease_renewed", "task", leaseMatch[1], { lease_expires_at: expires });
     return json({ ok: true, lease_expires_at: expires });
@@ -311,6 +315,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (reportMatch && request.method === "POST") {
     const data = await body(request);
     const claimId = requireString(data.claim_id, "claim_id", 80);
+    const sessionId = requireString(data.session_id, "session_id", 80);
     const resultSha = requireString(data.result_sha, "result_sha", 64);
     if (!isGitCommitSha(resultSha)) return json({ error: "INVALID_RESULT_SHA" }, 400);
     const commitUrl = typeof data.commit_url === "string" ? data.commit_url : null;
@@ -318,7 +323,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const testSummary = typeof data.test_summary === "string" ? data.test_summary.slice(0, 4000) : null;
     const evidence = Array.isArray(data.evidence) ? data.evidence.slice(0, 20) : [];
     if (evidence.some((item) => typeof item !== "string" || item.length > 1000)) return json({ error: "INVALID_EVIDENCE" }, 400);
-    const result = await env.DB.prepare("UPDATE tasks SET result_sha=?,commit_url=?,test_summary=?,evidence_json=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claim_id=? AND lease_expires_at>?").bind(resultSha, commitUrl, testSummary, JSON.stringify(evidence), now(), reportMatch[1], org, actor.id, claimId, now()).run();
+    const result = await env.DB.prepare("UPDATE tasks SET result_sha=?,commit_url=?,test_summary=?,evidence_json=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>?").bind(resultSha, commitUrl, testSummary, JSON.stringify(evidence), now(), reportMatch[1], org, actor.id, sessionId, claimId, now()).run();
     if (!result.meta.changes) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
     await audit(env, org, actor, "task.reported", "task", reportMatch[1], { result_sha: resultSha, has_commit_url: Boolean(commitUrl), evidence_count: evidence.length });
     return json({ ok: true, result_sha: resultSha, commit_url: commitUrl, evidence_count: evidence.length });
