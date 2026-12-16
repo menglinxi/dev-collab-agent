@@ -91,7 +91,7 @@ function createTestContext() {
     const data = await res.json().catch(() => ({}));
     return { status: res.status, data: data as Record<string, any> };
   }
-  return { sqlite, api };
+  return { sqlite, api, sessionByToken };
 }
 
 describe("P006 V1.0 API integration tests", () => {
