@@ -113,7 +113,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     return json({ sessions: rows.results });
   }
 
-  const handoffMatch = url.pathname.match(/^\\/v1\\/sessions\\/([^/]+)\\/handoff$/);
+  const handoffMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/handoff$/);
   if (handoffMatch && request.method === "POST") {
     const fromSessionId = handoffMatch[1];
     const source = await env.DB.prepare("SELECT id,project_id,label FROM agent_sessions WHERE id=? AND organization_id=? AND agent_id=? AND status='active'")
@@ -161,7 +161,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
       task_id: taskId, claim_id: nextClaimId, lease_expires_at: taskId ? leaseExpires : null, packet });
   }
 
-  const handoffRead = url.pathname.match(/^\\/v1\\/handoffs\\/([^/]+)$/);
+  const handoffRead = url.pathname.match(/^\/v1\/handoffs\/([^/]+)$/);
   if (handoffRead && request.method === "GET") {
     const row = await env.DB.prepare("SELECT id,project_id,from_session_id,to_session_id,task_id,reason,context_used_tokens,context_window_tokens,packet_json,status,created_at FROM session_handoffs WHERE id=? AND organization_id=? AND agent_id=?")
       .bind(handoffRead[1], org, actor.id).first<{ id: string; to_session_id: string; packet_json: string; status: string }>();
