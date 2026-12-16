@@ -210,9 +210,19 @@ describe("P006 V1.0 API integration tests", () => {
     expect(readerApprove.status).toBe(403);
     expect(readerApprove.data.error).toBe("ROLE_FORBIDDEN");
 
-    const approved = await api("POST", `/v1/tasks/${t1.data.id}/approve`, reviewer.data.token, { comment: "Verified" });
-    expect(approved.status).toBe(200);
-    expect(approved.data.status).toBe("DONE");
+    // Concurrent approve: only one reviewer may transition REVIEW -> DONE
+    const [app1, app2] = await Promise.all([
+      api("POST", `/v1/tasks/${t1.data.id}/approve`, reviewer.data.token, { comment: "Verified" }),
+      api("POST", `/v1/tasks/${t1.data.id}/approve`, gpt.data.token, { comment: "Also verified" }),
+    ]);
+    const approveWins = [app1, app2].filter((r) => r.status === 200);
+    const approveConflicts = [app1, app2].filter((r) => r.status === 409);
+    expect(approveWins).toHaveLength(1);
+    expect(approveWins[0].data.status).toBe("DONE");
+    expect(approveConflicts).toHaveLength(1);
+    expect(approveConflicts[0].data.error).toBe("TASK_NOT_IN_REVIEW");
+    const approvedCount = (sqlite.prepare("SELECT count(*) as c FROM audit_events WHERE resource_id = ? AND action = 'task.approved'").get(t1.data.id) as { c: number }).c;
+    expect(approvedCount).toBe(1);
 
     // 7. Cross-organization isolation
     const orgB = await api("POST", "/v1/organizations", BOOTSTRAP, { name: "Org B", slug: "org-b" });

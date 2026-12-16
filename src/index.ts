@@ -290,7 +290,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (!task.result_sha || !task.commit_url) return json({ error: "DELIVERY_EVIDENCE_REQUIRED" }, 409);
     const data = await body(request).catch(() => ({} as Json));
     const comment = typeof data.comment === "string" ? data.comment.slice(0, 2000) : null;
-    await env.DB.prepare("UPDATE tasks SET status='DONE',updated_at=? WHERE id=? AND organization_id=? AND status IN ('REVIEW','ACCEPTANCE')").bind(now(), task.id, org).run();
+    const approveRes = await env.DB.prepare("UPDATE tasks SET status='DONE',updated_at=? WHERE id=? AND organization_id=? AND status IN ('REVIEW','ACCEPTANCE')").bind(now(), task.id, org).run();
+    if (!approveRes.meta.changes) return json({ error: "TASK_NOT_IN_REVIEW" }, 409);
     await audit(env, org, actor, "task.approved", "task", task.id, { result_sha: task.result_sha, comment });
     return json({ ok: true, id: task.id, status: "DONE", approved_by: actor.id });
   }
