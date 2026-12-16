@@ -129,6 +129,62 @@ export function saveHandoffState(stateDir, conversationId, state) {
   writeJsonAtomic(filePath, { ...state, updated_at: new Date().toISOString() });
 }
 
+export function createCheckpointTracker({
+  stateDir,
+  repoDir,
+  serverUrl,
+  projectId,
+  sessionId,
+  conversationId,
+  task,
+  saveFn = saveCheckpoint,
+  captureGitFn = captureGitState,
+}) {
+  let checkpointFailed = false;
+  let latestCheckpoint = {
+    conversation_id: conversationId || sessionId,
+    server_url: serverUrl,
+    project_id: projectId,
+    session_id: sessionId,
+    task_id: task.id,
+    claim_id: task.claim_id,
+    goal: task.title || task.task_key || "",
+    stage: "claimed",
+    completed: ["task claimed"],
+    pending: ["execute task", "run tests", "report commit"],
+    decisions_and_constraints: ["staging only", "no self-approval"],
+    tests: { command: "pending", status: "pending", summary: "" },
+    last_error: null,
+    next_action: "transition to IN_PROGRESS and execute task",
+  };
+  const update = (patch = {}) => {
+    latestCheckpoint = {
+      ...latestCheckpoint,
+      ...patch,
+      conversation_id: conversationId || sessionId,
+      server_url: serverUrl,
+      project_id: projectId,
+      session_id: sessionId,
+      task_id: task.id,
+      claim_id: task.claim_id,
+      git: patch.git || captureGitFn(repoDir),
+    };
+    try {
+      const saved = saveFn(stateDir, latestCheckpoint);
+      checkpointFailed = false;
+      return saved;
+    } catch (error) {
+      checkpointFailed = true;
+      const err = new Error(`CHECKPOINT_PERSISTENCE_FAILED: ${error instanceof Error ? error.message : String(error)}`);
+      throw err;
+    }
+  };
+  return {
+    update,
+    isFailed: () => checkpointFailed,
+    getLatest: () => latestCheckpoint,
+  };
+}
 export function verifyCheckpointConsistency(checkpoint, expected = {}) {
   const mismatches = [];
   if (!checkpoint) {

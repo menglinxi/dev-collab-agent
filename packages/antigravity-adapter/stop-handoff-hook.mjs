@@ -22,13 +22,21 @@ export function redactSecrets(text, secrets = []) {
   return out.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]");
 }
 
-function resolveToken(env, checkpoint) {
+function resolveToken(env, checkpoint, logger) {
   if (env.DEVCOLLAB_TOKEN) return env.DEVCOLLAB_TOKEN.trim();
   if (checkpoint?.token_env_file) {
-    const raw = readFileSync(checkpoint.token_env_file, "utf8");
-    const key = checkpoint.token_env_key || "ANTIGRAVITY_TOKEN";
-    const match = raw.match(new RegExp(`^${key}=(.+)$`, "m"));
-    if (match) return match[1].trim();
+    try {
+      const raw = readFileSync(checkpoint.token_env_file, "utf8");
+      const key = checkpoint.token_env_key || "ANTIGRAVITY_TOKEN";
+      const match = raw.match(new RegExp(`^${key}=(.+)$`, "m"));
+      if (match) return match[1].trim();
+    } catch (error) {
+      logger?.error?.(JSON.stringify({
+        event: "token_file_read_error",
+        error: error instanceof Error ? error.message : String(error),
+      }));
+      return null;
+    }
   }
   return null;
 }
@@ -128,15 +136,24 @@ async function runStopHookCore({
       return { action: "error", error: "CHECKPOINT_OR_SESSION_MISSING" };
     }
 
-    const token = resolveToken(env, checkpoint);
-    if (!token) {
-      logger.error(JSON.stringify({ event: "handoff_error", conversationId, error: "MISSING_DEVCOLLAB_TOKEN" }));
-      return { action: "error", error: "MISSING_DEVCOLLAB_TOKEN" };
-    }
-
     const lsAddress = env.ANTIGRAVITY_LS_ADDRESS || "";
     const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN || "";
     const handoffTag = existing?.handoff_tag || `devcollab-handoff-${checkpoint.session_id}`;
+
+    const token = resolveToken(env, checkpoint, logger);
+    if (!token) {
+      logger.error(JSON.stringify({ event: "handoff_error", conversationId, error: "MISSING_OR_UNREADABLE_DEVCOLLAB_TOKEN" }));
+      saveHandoffState(stateDir, conversationId, {
+        state: "retry_required",
+        handoff_completed: false,
+        from_conversation_id: conversationId,
+        from_session_id: checkpoint.session_id,
+        handoff_tag: handoffTag,
+        ...(existing?.handoff_data ? { handoff_id: existing.handoff_id, to_session_id: existing.to_session_id, new_claim_id: existing.new_claim_id, handoff_data: existing.handoff_data } : {}),
+        last_error: "MISSING_OR_UNREADABLE_DEVCOLLAB_TOKEN",
+      });
+      return { action: "retry_pending", error: "MISSING_OR_UNREADABLE_DEVCOLLAB_TOKEN" };
+    }
 
     let handoffData = existing?.handoff_data || null;
     if (!handoffData) {
@@ -164,15 +181,30 @@ async function runStopHookCore({
           next_action: checkpoint.next_action,
         },
       };
-      const res = await fetchImpl(`${checkpoint.server_url.replace(/\/$/, "")}/v1/sessions/${encodeURIComponent(checkpoint.session_id)}/handoff`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify(handoffPayload),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      let res;
+      try {
+        res = await fetchImpl(`${checkpoint.server_url.replace(/\/$/, "")}/v1/sessions/${encodeURIComponent(checkpoint.session_id)}/handoff`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(handoffPayload),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (error) {
+        const msg = redactSecrets(error instanceof Error ? error.message : String(error), [token, csrfToken]);
+        logger.error(JSON.stringify({ event: "handoff_api_network_error", error: msg }));
+        saveHandoffState(stateDir, conversationId, {
+          state: "retry_required",
+          handoff_completed: false,
+          from_conversation_id: conversationId,
+          from_session_id: checkpoint.session_id,
+          handoff_tag: handoffTag,
+          last_error: "HANDOFF_API_NETWORK_ERROR",
+        });
+        return { action: "retry_pending", error: "HANDOFF_API_NETWORK_ERROR" };
+      }
       const body = await res.json().catch(() => ({}));
       if (!res.ok) {
         const msg = redactSecrets(JSON.stringify(body), [token, csrfToken]);
@@ -185,7 +217,7 @@ async function runStopHookCore({
           handoff_tag: handoffTag,
           last_error: body?.error || `HTTP_${res.status}`,
         });
-        return { action: "error", error: body?.error || `HTTP_${res.status}` };
+        return { action: "retry_pending", error: body?.error || `HTTP_${res.status}` };
       }
       handoffData = body;
     }
@@ -362,16 +394,24 @@ export async function handleStopHook(options) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
-  const chunks = [];
-  for await (const c of process.stdin) chunks.push(c);
-  const raw = Buffer.concat(chunks).toString("utf8").trim();
-  let payload = {};
-  if (raw) {
-    try { payload = JSON.parse(raw); } catch {
-      console.error(JSON.stringify({ event: "stop_hook_invalid_json" }));
-      process.exit(0);
+  try {
+    const chunks = [];
+    for await (const c of process.stdin) chunks.push(c);
+    const raw = Buffer.concat(chunks).toString("utf8").trim();
+    let payload = {};
+    if (raw) {
+      try { payload = JSON.parse(raw); } catch {
+        console.error(JSON.stringify({ event: "stop_hook_invalid_json" }));
+        process.stdout.write(JSON.stringify({}));
+        process.exit(0);
+      }
     }
+    await handleStopHook({ payload });
+  } catch (error) {
+    console.error(JSON.stringify({
+      event: "stop_hook_unhandled_error",
+      error: error instanceof Error ? error.message : String(error),
+    }));
   }
-  await handleStopHook({ payload });
   process.stdout.write(JSON.stringify({}));
 }

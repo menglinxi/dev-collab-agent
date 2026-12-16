@@ -6,6 +6,7 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import worker, { type Env } from "../src/index";
 import {
+  createCheckpointTracker,
   loadCheckpoint,
   loadHandoffState,
   saveCheckpoint,
@@ -304,5 +305,61 @@ describe("Antigravity Host Adapter & Checkpoint", () => {
     });
     expect(() => JSON.parse(startStdout)).not.toThrow();
     expect(JSON.parse(startStdout)).toEqual({});
+  });
+
+  it("P1-1: transitions to retry_required on unreadable token file or handoff network failure without breaking hook JSON output", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "devcollab-p1-1-"));
+    tempDirs.push(stateDir);
+
+    saveCheckpoint(stateDir, {
+      conversation_id: "conv-p1-1",
+      server_url: "https://devcol.test",
+      project_id: "proj-1",
+      session_id: "sess-1",
+      task_id: "task-1",
+      claim_id: "claim-1",
+      token_env_file: join(stateDir, "missing-token.env"),
+    });
+
+    const missingTokRes = await handleStopHook({
+      payload: { conversationId: "conv-p1-1", terminationReason: "MAX_TOKEN_BUDGET_EXCEEDED" },
+      env: {},
+      stateDir,
+      logger: { error() {} } as unknown as Console,
+    });
+    expect(missingTokRes.action).toBe("retry_pending");
+    expect(missingTokRes.error).toBe("MISSING_OR_UNREADABLE_DEVCOLLAB_TOKEN");
+    expect(loadHandoffState(stateDir, "conv-p1-1").state).toBe("retry_required");
+
+    const netErrRes = await handleStopHook({
+      payload: { conversationId: "conv-p1-1", terminationReason: "MAX_TOKEN_BUDGET_EXCEEDED" },
+      env: { DEVCOLLAB_TOKEN: "dca_test_token_123456" },
+      stateDir,
+      fetchImpl: async () => { throw new Error("ECONNRESET"); },
+      logger: { error() {} } as unknown as Console,
+    });
+    expect(netErrRes.action).toBe("retry_pending");
+    expect(netErrRes.error).toBe("HANDOFF_API_NETWORK_ERROR");
+    expect(loadHandoffState(stateDir, "conv-p1-1").state).toBe("retry_required");
+  });
+
+  it("P1-2: aborts execution and blocks handoff when checkpoint persistence fails", () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "devcollab-p1-2-"));
+    tempDirs.push(stateDir);
+
+    const tracker = createCheckpointTracker({
+      stateDir,
+      repoDir: process.cwd(),
+      serverUrl: "https://devcol.test",
+      projectId: "proj-1",
+      sessionId: "sess-1",
+      conversationId: "conv-p1-2",
+      task: { id: "task-1", claim_id: "claim-1", title: "Test" },
+      captureGitFn: () => ({ branch: "feat/session-isolation-v1", commit: "abc", working_tree_clean: true, status_summary: "clean" }),
+      saveFn: () => { throw new Error("ENOSPC: disk full"); },
+    });
+
+    expect(() => tracker.update({ stage: "in_progress" })).toThrow("CHECKPOINT_PERSISTENCE_FAILED");
+    expect(tracker.isFailed()).toBe(true);
   });
 });

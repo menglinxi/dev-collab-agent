@@ -5,7 +5,7 @@
  */
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
-import { captureGitState, getDefaultStateDir, saveCheckpoint } from "../antigravity-adapter/checkpoint.mjs";
+import { createCheckpointTracker, getDefaultStateDir } from "../antigravity-adapter/checkpoint.mjs";
 
 function arg(name, fallback) {
   const index = process.argv.indexOf(name);
@@ -98,42 +98,16 @@ async function runTask(task) {
   let handoffPerformed = false;
   let leaseLost = false;
   let renewing = false;
-  let latestCheckpoint = {
-    conversation_id: activeConversationId,
-    server_url: server,
-    project_id: project,
-    session_id: taskSessionId,
-    task_id: task.id,
-    claim_id: task.claim_id,
-    goal: task.title || task.task_key || "",
-    stage: "claimed",
-    completed: ["task claimed"],
-    pending: ["execute task", "run tests", "report commit"],
-    decisions_and_constraints: ["staging only", "no self-approval"],
-    tests: { command: "pending", status: "pending", summary: "" },
-    last_error: null,
-    next_action: "transition to IN_PROGRESS and execute task",
-  };
-  const updateCheckpoint = (patch = {}) => {
-    latestCheckpoint = {
-      ...latestCheckpoint,
-      ...patch,
-      conversation_id: activeConversationId,
-      server_url: server,
-      project_id: project,
-      session_id: taskSessionId,
-      task_id: task.id,
-      claim_id: task.claim_id,
-      git: patch.git || captureGitState(repoDir),
-    };
-    try {
-      return saveCheckpoint(stateDir, latestCheckpoint);
-    } catch (err) {
-      console.error(JSON.stringify({ event: "checkpoint_save_failed", reason: err instanceof Error ? err.message : String(err) }));
-      return latestCheckpoint;
-    }
-  };
-  updateCheckpoint();
+  const tracker = createCheckpointTracker({
+    stateDir,
+    repoDir,
+    serverUrl: server,
+    projectId: project,
+    sessionId: taskSessionId,
+    conversationId: activeConversationId,
+    task,
+  });
+  const updateCheckpoint = tracker.update;
   const renew = async () => {
     if (renewing || leaseLost || controller.signal.aborted) return;
     renewing = true;
@@ -145,6 +119,9 @@ async function runTask(task) {
     } finally { renewing = false; }
   };
   const requestContextHandoff = async ({ used_tokens, window_tokens, packet, reason = "context_threshold" }) => {
+    if (tracker.isFailed()) {
+      throw new Error("CHECKPOINT_PERSISTENCE_FAILED_HANDOFF_BLOCKED");
+    }
     if (!Number.isSafeInteger(used_tokens) || !Number.isSafeInteger(window_tokens) || window_tokens <= 0 ||
         used_tokens / window_tokens < handoffThreshold) {
       return { triggered: false, threshold: handoffThreshold };
@@ -166,6 +143,7 @@ async function runTask(task) {
   };
   const timer = setInterval(renew, Math.max(10000, Math.floor(leaseSeconds * 1000 / 3)));
   try {
+    updateCheckpoint();
     await api(taskPath + "/status", "POST", { claim_id: task.claim_id, session_id: taskSessionId, status: "IN_PROGRESS" });
     updateCheckpoint({ stage: "in_progress", completed: ["task claimed", "status IN_PROGRESS"], next_action: "execute task steps" });
     const result = await executeTask(task, {
@@ -176,12 +154,13 @@ async function runTask(task) {
       saveCheckpoint: updateCheckpoint
     });
     if (leaseLost) throw new Error("CLAIM_LEASE_LOST");
+    if (tracker.isFailed()) throw new Error("CHECKPOINT_PERSISTENCE_FAILED");
     if (!result || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(result.result_sha || "") || !/^https:\/\/github\.com\//i.test(result.commit_url || "")) {
       throw new Error("EXECUTOR_MUST_RETURN_VALID_COMMIT_SHA_AND_GITHUB_URL");
     }
     updateCheckpoint({
       stage: "tested",
-      completed: [...new Set([...latestCheckpoint.completed, "tests completed", "commit created"])],
+      completed: [...new Set([...tracker.getLatest().completed, "tests completed", "commit created"])],
       pending: ["report delivery", "submit REVIEW"],
       tests: { command: "executor_tests", status: "passed", summary: result.test_summary || "" },
       next_action: "report delivery and submit REVIEW",
@@ -194,7 +173,7 @@ async function runTask(task) {
     await api(taskPath + "/status", "POST", { claim_id: task.claim_id, session_id: taskSessionId, status: "REVIEW" });
     updateCheckpoint({
       stage: "review",
-      completed: [...new Set([...latestCheckpoint.completed, "delivery reported", "submitted REVIEW"])],
+      completed: [...new Set([...tracker.getLatest().completed, "delivery reported", "submitted REVIEW"])],
       pending: ["reviewer approval"],
       next_action: "await reviewer approval",
     });
@@ -205,7 +184,9 @@ async function runTask(task) {
       return;
     }
     const reason = String(error?.message || "EXECUTION_FAILED").replaceAll(token, "[REDACTED]").slice(0, 2000);
-    updateCheckpoint({ stage: "failed", last_error: reason, next_action: "retry or inspect error" });
+    if (!tracker.isFailed()) {
+      try { updateCheckpoint({ stage: "failed", last_error: reason, next_action: "retry or inspect error" }); } catch {}
+    }
     if (!controller.signal.aborted && !leaseLost) {
       try {
         await api(taskPath + "/status", "POST", { claim_id: task.claim_id, session_id: taskSessionId, status: "FAILED", error: reason });
