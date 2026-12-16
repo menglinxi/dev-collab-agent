@@ -116,6 +116,20 @@ async function handle(request: Request, env: Env): Promise<Response> {
   const handoffMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/handoff$/);
   if (handoffMatch && request.method === "POST") {
     const fromSessionId = handoffMatch[1];
+    // A Stop hook or host adapter may retry after the server committed but before
+    // the caller received the response. Return the original handoff instead of
+    // attempting a second transfer (UNIQUE(from_session_id)).
+    const existing = await env.DB.prepare("SELECT h.id,h.from_session_id,h.to_session_id,h.task_id,h.packet_json,h.status,h.created_at,t.claim_id,t.lease_expires_at FROM session_handoffs h LEFT JOIN tasks t ON t.id=h.task_id WHERE h.from_session_id=? AND h.organization_id=? AND h.agent_id=?")
+      .bind(fromSessionId, org, actor.id).first<{ id: string; from_session_id: string; to_session_id: string; task_id: string | null; packet_json: string; status: string; created_at: string; claim_id: string | null; lease_expires_at: string | null }>();
+    if (existing) {
+      const successor = await env.DB.prepare("SELECT status FROM agent_sessions WHERE id=? AND organization_id=? AND agent_id=?")
+        .bind(existing.to_session_id, org, actor.id).first<{ status: string }>();
+      return json({
+        handoff_id: existing.id, from_session_id: existing.from_session_id, session_id: existing.to_session_id,
+        status: successor?.status || "unknown", task_id: existing.task_id, claim_id: existing.claim_id,
+        lease_expires_at: existing.lease_expires_at, packet: JSON.parse(existing.packet_json), idempotent_replay: true
+      });
+    }
     const source = await env.DB.prepare("SELECT id,project_id,label FROM agent_sessions WHERE id=? AND organization_id=? AND agent_id=? AND status='active'")
       .bind(fromSessionId, org, actor.id).first<{ id: string; project_id: string; label: string }>();
     if (!source) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 409);
