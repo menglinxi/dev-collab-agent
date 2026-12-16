@@ -10,7 +10,11 @@
     "test": "vitest run",
     "test:watch": "vitest"
   },
-  "dependencies": {},
+  "dependencies": {
+    "agents": "^0.20.0",
+    "@modelcontextprotocol/server": "2.0.0",
+    "zod": "^4.1.12"
+  },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261214.1",
     "typescript": "^5.9.3",
