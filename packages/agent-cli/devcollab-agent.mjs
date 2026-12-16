@@ -60,15 +60,10 @@ async function initializeSession() {
     const resumed = await api("/v1/sessions/" + encodeURIComponent(configuredSession) + "/resume", "POST", {});
     sessionId = resumed.id || configuredSession;
   } else {
-    const listed = await api("/v1/sessions?project_id=" + encodeURIComponent(project));
-    const resumable = (listed.sessions || []).find((item) => item.status === "active");
-    if (resumable) {
-      await api("/v1/sessions/" + encodeURIComponent(resumable.id) + "/resume", "POST", {});
-      sessionId = resumable.id;
-    } else {
-      const created = await api("/v1/sessions", "POST", { project_id: project, label: "agent-cli " + new Date().toISOString() });
-      sessionId = created.id;
-    }
+    // A fresh runner process is a distinct conversation. Never attach it to an
+    // arbitrary active session, which could belong to another concurrent runner.
+    const created = await api("/v1/sessions", "POST", { project_id: project, label: "agent-cli " + new Date().toISOString() });
+    sessionId = created.id;
   }
   if (!sessionId) throw new Error("SESSION_INITIALIZATION_FAILED");
   console.log(JSON.stringify({ event: "session_ready", session_id: sessionId, project_id: project }));
