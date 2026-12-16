@@ -99,6 +99,24 @@ async function handle(request: Request, env: Env): Promise<Response> {
     return project ? json(project) : json({ error: "NOT_FOUND" }, 404);
   }
 
+  const projectAgents = url.pathname.match(/^\/v1\/projects\/([^/]+)\/agents$/);
+  if (projectAgents && request.method === "POST") {
+    const projectId = projectAgents[1];
+    const membership = await env.DB.prepare("SELECT role FROM project_agents WHERE project_id=? AND agent_id=?").bind(projectId, actor.id).first<{ role: string }>();
+    if (!membership || !["owner", "maintainer"].includes(membership.role)) return json({ error: "PROJECT_FORBIDDEN" }, 403);
+    const data = await body(request);
+    const targetAgentId = requireString(data.agent_id, "agent_id", 80);
+    const role = typeof data.role === "string" ? data.role : "contributor";
+    if (!["owner", "maintainer", "contributor", "reviewer", "reader"].includes(role)) return json({ error: "INVALID_ROLE" }, 400);
+    const targetAgent = await env.DB.prepare("SELECT id FROM agents WHERE id=? AND organization_id=? AND status!='revoked'").bind(targetAgentId, org).first();
+    if (!targetAgent) return json({ error: "AGENT_NOT_FOUND" }, 404);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO project_agents (project_id,agent_id,role) VALUES (?,?,?) ON CONFLICT(project_id,agent_id) DO UPDATE SET role=excluded.role").bind(projectId, targetAgentId, role),
+      env.DB.prepare("INSERT INTO audit_events (id,organization_id,actor_type,actor_id,action,resource_type,resource_id,metadata_json) VALUES (?,?, 'agent',?,'project.agent_added','project',?,?)").bind(id(), org, actor.id, projectId, JSON.stringify({ agent_id: targetAgentId, role }))
+    ]);
+    return json({ ok: true, project_id: projectId, agent_id: targetAgentId, role }, 201);
+  }
+
   const taskCollection = url.pathname.match(/^\/v1\/projects\/([^/]+)\/tasks$/);
   if (taskCollection && request.method === "POST") {
     const projectId = taskCollection[1];
