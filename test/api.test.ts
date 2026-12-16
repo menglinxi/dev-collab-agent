@@ -61,7 +61,7 @@ function createD1FromSqlite(db: DatabaseSync): D1Database {
 
 function createTestContext() {
   const sqlite = new DatabaseSync(":memory:");
-  for (const file of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql"]) {
+  for (const file of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql"]) {
     sqlite.exec(readFileSync(resolve("migrations", file), "utf8"));
   }
   const env: Env = {
@@ -70,7 +70,12 @@ function createTestContext() {
     ENVIRONMENT: "test",
   };
   const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+  const sessionByToken = new Map<string, string>();
   async function api(method: string, path: string, token?: string, body?: unknown) {
+    if (token && body && typeof body === "object" && !Array.isArray(body) &&
+        (path === "/v1/tasks/claim" || /^\/v1\/tasks\/[^/]+\/(status|lease|report)$/.test(path))) {
+      body = { ...(body as Record<string, unknown>), session_id: sessionByToken.get(token) };
+    }
     const headers: Record<string, string> = {};
     if (token) headers.authorization = `Bearer ${token}`;
     if (body !== undefined) headers["content-type"] = "application/json";
@@ -106,6 +111,11 @@ describe("P006 V1.0 API integration tests", () => {
     const proj = await api("POST", "/v1/projects", gpt.data.token, { project_key: "P006", name: "DevCollab" });
     expect(proj.status).toBe(201);
     const projectId = proj.data.id;
+    for (const agent of [gpt, anti, reviewer, reader]) {
+      const createdSession = await api("POST", "/v1/sessions", agent.data.token, { project_id: projectId, label: agent.data.name + " test conversation" });
+      expect(createdSession.status).toBe(201);
+      sessionByToken.set(agent.data.token, createdSession.data.id);
+    }
 
     expect((await api("POST", `/v1/projects/${projectId}/agents`, gpt.data.token, { agent_id: anti.data.id, role: "contributor" })).status).toBe(201);
     expect((await api("POST", `/v1/projects/${projectId}/agents`, gpt.data.token, { agent_id: reviewer.data.id, role: "reviewer" })).status).toBe(201);
