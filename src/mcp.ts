@@ -42,6 +42,34 @@ function createServer(apiCall: ApiCall): McpServer {
     inputSchema: { session_id: z.string().min(1).max(80) }
   }, async ({ session_id }) => call("POST", "/v1/sessions/" + encodeURIComponent(session_id) + "/close", {}));
 
+  server.registerTool("devcollab_handoff_session", {
+    description: "Atomically close this session and create a successor session with a durable handoff packet. Call before context exhaustion; include task_id and claim_id together when transferring an active task. The host runtime must start a fresh conversation using the returned session_id and packet.",
+    inputSchema: {
+      session_id: z.string().min(1).max(80),
+      reason: z.string().max(80).optional(),
+      context_used_tokens: z.number().int().nonnegative().optional(),
+      context_window_tokens: z.number().int().positive().optional(),
+      task_id: z.string().min(1).max(80).optional(),
+      claim_id: z.string().min(1).max(80).optional(),
+      packet: z.object({
+        objective: z.string().max(4000),
+        constraints: z.array(z.string().max(1000)).max(30).optional(),
+        completed: z.array(z.string().max(2000)).max(50).optional(),
+        remaining: z.array(z.string().max(2000)).max(50).optional(),
+        decisions: z.array(z.string().max(2000)).max(30).optional(),
+        artifacts: z.array(z.string().max(1000)).max(30).optional(),
+        git: z.object({ branch: z.string().max(200).optional(), commit: z.string().max(64).optional(), dirty_worktree: z.boolean().optional() }).optional(),
+        tests: z.array(z.string().max(1000)).max(30).optional(),
+        next_action: z.string().max(4000)
+      })
+    }
+  }, async ({ session_id, ...payload }) => call("POST", "/v1/sessions/" + encodeURIComponent(session_id) + "/handoff", payload as Json));
+
+  server.registerTool("devcollab_get_handoff", {
+    description: "Fetch a persisted handoff packet by handoff_id when resuming in a successor session.",
+    inputSchema: { handoff_id: z.string().min(1).max(80) }
+  }, async ({ handoff_id }) => call("GET", "/v1/handoffs/" + encodeURIComponent(handoff_id)));
+
   server.registerTool("devcollab_list_projects", {
     description: "List projects accessible to the authenticated DevCollab Agent.",
     inputSchema: {}
