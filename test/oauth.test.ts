@@ -598,6 +598,102 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     expect(orgBStillOk.status).toBe(200);
     expect((await (await call(`/admin/api/state?project_id=${encodeURIComponent(projectB.id)}`, { headers: { cookie } })).json() as any).oauth_clients).toHaveLength(1);
 
+    // 3b. Same-organization two-project isolation: revoking shared client or family in project A cannot revoke project B's agent tokens
+    const agent2 = await adminCall("/v1/agents", { method: "POST", body: JSON.stringify({ organization_id: org.id, name: "SameOrgAgent2", kind: "external" }) });
+    const proj2Res = await call("/v1/projects", {
+      method: "POST",
+      headers: { authorization: `Bearer ${agent2.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ project_key: "P-MC2", name: "SameOrgProject2" }),
+    });
+    const project2 = await proj2Res.json() as any;
+
+    const sharedDcr = await call("/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ client_name: "SharedOrgClient", redirect_uris: ["http://127.0.0.1:47777/callback"], token_endpoint_auth_method: "none" }),
+    });
+    const sharedClient = await sharedDcr.json() as any;
+    const authWithSharedClient = async (targetAgentToken: string, tag: string) => {
+      const ver = `shared_${tag}_verifier_`.padEnd(48, "z");
+      const chal = createHash("sha256").update(ver).digest("base64url");
+      const post = await call("/authorize", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: sharedClient.client_id,
+          redirect_uri: "http://127.0.0.1:47777/callback",
+          state: `st_${tag}`,
+          code_challenge: chal,
+          resource: "https://devcol.test/mcp",
+          agent_token: targetAgentToken,
+        }).toString(),
+      });
+      const authCode = decodeURIComponent((await post.text()).match(/code=([^&"]+)/)![1]);
+      return (await call("/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ grant_type: "authorization_code", code: authCode, client_id: sharedClient.client_id, redirect_uri: "http://127.0.0.1:47777/callback", code_verifier: ver }).toString(),
+      })).json() as Promise<any>;
+    };
+    const tokP1 = await authWithSharedClient(agent.token, "p1");
+    const tokP2 = await authWithSharedClient(agent2.token, "p2");
+
+    const p2State = await (await call(`/admin/api/state?project_id=${encodeURIComponent(project2.id)}`, { headers: { cookie } })).json() as any;
+    const p2Family = p2State.oauth_grants.find((g: any) => g.client_id === sharedClient.client_id && g.agent_id === agent2.id).family_id;
+
+    // Missing project_id on family revoke -> 400 PROJECT_ID_REQUIRED
+    const famMissingProj = await call(`/admin/api/oauth/families/${encodeURIComponent(p2Family)}/revoke`, {
+      method: "POST",
+      headers: { cookie, origin: "https://devcol.test", "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(famMissingProj.status).toBe(400);
+
+    // Wrong project in same org on family revoke -> 403 PROJECT_SCOPE_MISMATCH
+    const famWrongProj = await call(`/admin/api/oauth/families/${encodeURIComponent(p2Family)}/revoke`, {
+      method: "POST",
+      headers: { cookie, origin: "https://devcol.test", "content-type": "application/json" },
+      body: JSON.stringify({ project_id: project.id }),
+    });
+    expect(famWrongProj.status).toBe(403);
+
+    // Client revoke scoped to project 1 revokes agent's token, leaves same-org project 2 agent2's token active
+    const p1ClientRevoke = await call(`/admin/api/oauth/clients/${encodeURIComponent(sharedClient.client_id)}/revoke`, {
+      method: "POST",
+      headers: { cookie, origin: "https://devcol.test", "content-type": "application/json" },
+      body: JSON.stringify({ project_id: project.id }),
+    });
+    expect(p1ClientRevoke.status).toBe(200);
+    expect((await p1ClientRevoke.json() as any).revoked_access_tokens).toBe(1);
+
+    const p1AfterRevoke = await call("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${tokP1.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 131, method: "tools/list" }),
+    });
+    expect(p1AfterRevoke.status).toBe(401);
+
+    const p2StillOk = await call("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${tokP2.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 132, method: "tools/list" }),
+    });
+    expect(p2StillOk.status).toBe(200);
+
+    // Family revoke with correct project2.id succeeds and revokes agent2
+    const famCorrectProj = await call(`/admin/api/oauth/families/${encodeURIComponent(p2Family)}/revoke`, {
+      method: "POST",
+      headers: { cookie, origin: "https://devcol.test", "content-type": "application/json" },
+      body: JSON.stringify({ project_id: project2.id }),
+    });
+    expect(famCorrectProj.status).toBe(200);
+    const p2AfterFamRevoke = await call("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${tokP2.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 133, method: "tools/list" }),
+    });
+    expect(p2AfterFamRevoke.status).toBe(401);
+
     // 4. Whole-agent revoke regression: revoking agent cuts off remaining chatgpt OAuth access too
     const wholeRevoke = await adminCall(`/v1/agents/${agent.id}/revoke`, { method: "POST", body: "{}" });
     expect(wholeRevoke.ok).toBe(true);
