@@ -274,6 +274,22 @@ export async function handleAgentEnrollmentInviteRequest(
     return json({ error: "ROLE_FORBIDDEN" }, 403);
   }
 
+  const routeUrl = new URL(request.url);
+  const suppliedOrigin = routeUrl.hostname === "devcollab.internal"
+    ? request.headers.get("x-devcollab-resource-origin")
+    : routeUrl.origin;
+  let enrollmentOrigin: string;
+  try {
+    const parsedOrigin = new URL(suppliedOrigin || "");
+    if (parsedOrigin.protocol !== "https:" || parsedOrigin.username || parsedOrigin.password ||
+        parsedOrigin.pathname !== "/" || parsedOrigin.search || parsedOrigin.hash) {
+      return json({ error: "INVALID_ENROLLMENT_ORIGIN" }, 400);
+    }
+    enrollmentOrigin = parsedOrigin.origin;
+  } catch {
+    return json({ error: "INVALID_ENROLLMENT_ORIGIN" }, 400);
+  }
+
   const inviteId = crypto.randomUUID();
   const inviteToken = randomInviteToken();
   const expiresAt = new Date(Date.now() + expiresInMinutes * 60_000).toISOString();
@@ -290,7 +306,7 @@ export async function handleAgentEnrollmentInviteRequest(
 
   return json({
     invite_id: inviteId,
-    enrollment_url: new URL("/enroll#invite=" + encodeURIComponent(inviteToken), new URL(request.url).origin).toString(),
+    enrollment_url: new URL("/enroll#invite=" + encodeURIComponent(inviteToken), enrollmentOrigin).toString(),
     project_id: projectId,
     role: "contributor",
     expires_at: expiresAt,
