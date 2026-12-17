@@ -34,6 +34,7 @@ Do not use the bootstrap administrator token as an MCP client credential. Issue 
 | devcollab_heartbeat | Refresh Agent online status |
 | devcollab_check_controller_link | Check the authenticated external Agent's Controller link; issue a one-time code when unlinked |
 | devcollab_approve_agent_link | Approve a pairing code as an OAuth-authenticated Controller Agent |
+| devcollab_create_agent_enrollment_invite | Create a short-lived, project-scoped, single-use invitation for a standard Agent Token |
 
 ## Local connection example
 
@@ -143,6 +144,19 @@ The pairing layer associates existing DevCollab Agent identities. It does not id
 - The server does not block existing MCP tools for unpaired Agents in this first phase. This avoids a first-connection deadlock and keeps legacy Agent Token clients compatible.
 
 The same ChatGPT login used from multiple internal browsers is not treated as multiple DevCollab Controllers. The stable unit is the explicitly selected Controller Agent ID, not the browser. If the same Controller Agent is used to authorize ChatGPT from different browsers, external Agent link checks resolve to that same Controller mapping. The server can report that an OAuth grant remains usable; it cannot claim that a particular ChatGPT browser is currently open or online.
+
+## Generic Agent enrollment (migration 0010)
+
+Every external client uses the same standard DevCollab Agent identity and `dca_...` Agent Token. No client-specific token types exist.
+
+An already-connected OAuth Controller who is an owner or maintainer of a project can call `devcollab_create_agent_enrollment_invite`. The tool returns a short-lived, single-use HTTPS enrollment URL. Redeeming it creates one standard Agent and grants only the `contributor` role in the invitation's project. The Agent Token is displayed once on the HTTPS enrollment page; it is never returned to the Controller MCP tool, stored in plaintext, or included in audit metadata.
+
+The enrollment secret is kept in the URL fragment, not the query string. The page removes it from browser history and exchanges it by same-origin HTTPS POST. The invitation hash is stored in D1 and redemption is transactionally single-use. Expired, altered, replayed, cross-project, or role-escalation attempts are rejected.
+
+After copying the Agent Token into the MCP client's Bearer Token field, call `devcollab_check_controller_link`. The existing one-time pairing code then links the Agent to the Controller. Enrollment grants project membership; pairing links Controller identity. These are separate steps.
+
+See [Generic Agent enrollment](AGENT_ENROLLMENT.md) for the full client setup procedure. 
+
 
 ## Conversation-scoped Controller Sessions (migration 0009)
 
