@@ -136,9 +136,12 @@ describe("public self-enrollment", () => {
 
   it("fails closed for missing, invalid, replayed, wrong-action and wrong-hostname Turnstile results", async () => {
     const { env } = setup();
+    const usedTokens = new Set<string>();
     const verify = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       const form = new URLSearchParams(String(init?.body || ""));
-      const token = form.get("response");
+      const token = form.get("response") || "";
+      if (usedTokens.has(token)) return new Response(JSON.stringify({ success: false, "error-codes": ["timeout-or-duplicate"] }), { status: 200 });
+      usedTokens.add(token);
       const result = token === "bad"
         ? { success: false, hostname: "devcol.pavoflow.ai", action: "devcollab_enroll" }
         : token === "wrong-action"
@@ -150,6 +153,11 @@ describe("public self-enrollment", () => {
     });
     vi.stubGlobal("fetch", verify);
 
+    const firstUse = await enroll(env, "203.0.113.9", "single-use-token");
+    expect(firstUse.status).toBe(201);
+    const replay = await enroll(env, "203.0.113.9", "single-use-token");
+    expect(replay.status).toBe(403);
+
     for (const token of ["bad", "wrong-action", "wrong-host"]) {
       const response = await enroll(env, "203.0.113.9", token);
       expect(response.status).toBe(403);
@@ -159,7 +167,7 @@ describe("public self-enrollment", () => {
       body: JSON.stringify({}),
     }), env, {} as ExecutionContext);
     expect(missing.status).toBe(400);
-    expect(verify).toHaveBeenCalledTimes(3);
+    expect(verify).toHaveBeenCalledTimes(5);
   });
 
   it("enforces ten successful issuances per IP/day across user agents, but isolates different IPs", async () => {
