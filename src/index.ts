@@ -754,6 +754,40 @@ async function handle(request: Request, env: Env): Promise<Response> {
       controller_delivery: controllerDelivery ? "queued" : "no_active_controller_session" });
   }
 
+  const taskReply = url.pathname.match(new RegExp("^/v1/tasks/([^/]+)/reply-to-controller$"));
+  if (taskReply && request.method === "POST") {
+    const data = await body(request);
+    const claimId = requireString(data.claim_id, "claim_id", 80);
+    const sessionId = requireString(data.session_id, "session_id", 80);
+    if (!(await requireActiveOwnedSession(env, actor, sessionId))) {
+      return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 409);
+    }
+    const task = await env.DB.prepare(
+      "SELECT t.id,t.project_id,t.origin_controller_session_id,cs.controller_agent_id,cs.status AS controller_status " +
+      "FROM tasks t LEFT JOIN controller_sessions cs ON cs.id=t.origin_controller_session_id " +
+      "WHERE t.id=? AND t.organization_id=? AND t.claimed_by_agent_id=? AND t.claimed_session_id=? AND t.claim_id=? AND t.lease_expires_at>?"
+    ).bind(taskReply[1], org, actor.id, sessionId, claimId, now()).first<{
+      id: string; project_id: string; origin_controller_session_id: string | null;
+      controller_agent_id: string | null; controller_status: string | null;
+    }>();
+    if (!task) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
+    if (!task.origin_controller_session_id || !task.controller_agent_id) {
+      return json({ error: "TASK_HAS_NO_CONTROLLER_ORIGIN" }, 409);
+    }
+    if (task.controller_status !== "active") {
+      return json({ error: "CONTROLLER_SESSION_CLOSED" }, 409);
+    }
+    const messageId = id();
+    const messageBody = requireString(data.body, "body", 20000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO messages (id,organization_id,project_id,task_id,sender_agent_id,recipient_agent_id,body,recipient_controller_session_id) VALUES (?,?,?,?,?,?,?,?)")
+        .bind(messageId, org, task.project_id, task.id, actor.id, task.controller_agent_id, messageBody, task.origin_controller_session_id),
+      env.DB.prepare("INSERT INTO audit_events (id,organization_id,actor_type,actor_id,action,resource_type,resource_id,metadata_json) VALUES (?,?, 'agent',?,'message.sent','message',?,?)")
+        .bind(id(), org, actor.id, messageId, JSON.stringify({ recipient_controller_session_id: task.origin_controller_session_id, task_id: task.id }))
+    ]);
+    return json({ id: messageId, task_id: task.id, recipient_controller_session_id: task.origin_controller_session_id }, 201);
+  }
+
   const approveMatch = url.pathname.match(/^\/v1\/tasks\/([^/]+)\/approve$/);
   if (approveMatch && request.method === "POST") {
     const task = await env.DB.prepare("SELECT id,project_id,status,claimed_by_agent_id,result_sha,commit_url FROM tasks WHERE id=? AND organization_id=?")
