@@ -45,7 +45,7 @@ function createD1(db: DatabaseSync): D1Database {
 describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
   it("supports OAuth 2.1 discovery, DCR, PKCE code exchange (with or without resource on /token), 22 tools, and legacy Agent token", async () => {
     const sqlite = new DatabaseSync(":memory:");
-    for (const f of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql", "0007_oauth_lifecycle.sql"]) {
+    for (const f of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql", "0007_oauth_lifecycle.sql", "0008_agent_controller_links.sql"]) {
       sqlite.exec(readFileSync(resolve("migrations", f), "utf8"));
     }
     const env: Env = { DB: createD1(sqlite), BOOTSTRAP_ADMIN_TOKEN: "boot-secret", ENVIRONMENT: "test" };
@@ -187,7 +187,9 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     expect(mcpTools.status).toBe(200);
     const sseLine = (await mcpTools.text()).split("\n").find((l) => l.startsWith("data: "))!;
     const tools = JSON.parse(sseLine.slice(6)).result.tools;
-    expect(tools).toHaveLength(22);
+    expect(tools).toHaveLength(24);
+    expect(tools.map((tool: { name: string }) => tool.name)).toContain("devcollab_check_controller_link");
+    expect(tools.map((tool: { name: string }) => tool.name)).toContain("devcollab_approve_agent_link");
 
     // Agent-scoped health reports current session and OAuth token lifecycle without exposing token values.
     const connectionHealth = await call("/v1/connection/health", { headers: { authorization: `Bearer ${gpt.token}` } });
@@ -229,7 +231,7 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
 
   it("accepts Codex-style loopback DCR redirect_uris and rejects unsafe redirect_uris", async () => {
     const sqlite = new DatabaseSync(":memory:");
-    for (const f of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql", "0007_oauth_lifecycle.sql"]) {
+    for (const f of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql", "0007_oauth_lifecycle.sql", "0008_agent_controller_links.sql"]) {
       sqlite.exec(readFileSync(resolve("migrations", f), "utf8"));
     }
     const env: Env = { DB: createD1(sqlite), BOOTSTRAP_ADMIN_TOKEN: "boot-secret", ENVIRONMENT: "test" };
@@ -285,7 +287,7 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
 
   it("supports multi-client isolation, dual-path /revoke, per-client health, admin grant visibility & independent revocation", async () => {
     const sqlite = new DatabaseSync(":memory:");
-    for (const f of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql", "0007_oauth_lifecycle.sql"]) {
+    for (const f of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql", "0007_oauth_lifecycle.sql", "0008_agent_controller_links.sql"]) {
       sqlite.exec(readFileSync(resolve("migrations", f), "utf8"));
     }
     const env = { DB: createD1(sqlite), BOOTSTRAP_ADMIN_TOKEN: "boot-secret", ENVIRONMENT: "test" } as Env;
@@ -707,7 +709,7 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
 
   it("delivers authorization code via 302 Location to live 127.0.0.1, localhost, and [::1] loopback callback listeners", async () => {
     const sqlite = new DatabaseSync(":memory:");
-    for (const f of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql", "0007_oauth_lifecycle.sql"]) {
+    for (const f of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql", "0007_oauth_lifecycle.sql", "0008_agent_controller_links.sql"]) {
       sqlite.exec(readFileSync(resolve("migrations", f), "utf8"));
     }
     const env = { DB: createD1(sqlite), BOOTSTRAP_ADMIN_TOKEN: "boot-secret", ENVIRONMENT: "test" } as Env;
