@@ -77,7 +77,8 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     const asMeta = await call("/.well-known/oauth-authorization-server");
     expect(asMeta.status).toBe(200);
     const asMetaData = await asMeta.json() as any;
-    expect(asMetaData.code_challenge_methods_supported).toEqual(["S256"]);\n    expect(asMetaData.grant_types_supported).toContain("refresh_token");\n    expect(asMetaData.client_id_metadata_document_supported).toBe(true);
+    expect(asMetaData.code_challenge_methods_supported).toEqual(["S256"]);
+    expect(asMetaData.grant_types_supported).toContain("refresh_token");\n    expect(asMetaData.client_id_metadata_document_supported).toBe(true);
 
     // 2. DCR: reject non-chatgpt redirect, accept chatgpt.com
     const badDcr = await call("/register", {
