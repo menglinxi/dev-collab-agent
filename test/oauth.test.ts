@@ -44,7 +44,7 @@ function createD1(db: DatabaseSync): D1Database {
 describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
   it("supports OAuth 2.1 discovery, DCR, PKCE code exchange (with or without resource on /token), 22 tools, and legacy Agent token", async () => {
     const sqlite = new DatabaseSync(":memory:");
-    for (const f of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql"]) {
+    for (const f of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql", "0007_oauth_lifecycle.sql"]) {
       sqlite.exec(readFileSync(resolve("migrations", f), "utf8"));
     }
     const env: Env = { DB: createD1(sqlite), BOOTSTRAP_ADMIN_TOKEN: "boot-secret", ENVIRONMENT: "test" };
@@ -76,7 +76,7 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
 
     const asMeta = await call("/.well-known/oauth-authorization-server");
     expect(asMeta.status).toBe(200);
-    expect((await asMeta.json() as any).code_challenge_methods_supported).toEqual(["S256"]);
+    expect((await asMeta.json() as any).code_challenge_methods_supported).toEqual(["S256"]);\n    expect((await asMeta.json() as any).grant_types_supported).toContain("refresh_token");\n    expect((await asMeta.json() as any).client_id_metadata_document_supported).toBe(true);
 
     // 2. DCR: reject non-chatgpt redirect, accept chatgpt.com
     const badDcr = await call("/register", {
@@ -161,7 +161,7 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     });
     expect(tokRes.status).toBe(200);
     const tokData = await tokRes.json() as any;
-    expect(tokData.access_token).toBeTruthy();
+    expect(tokData.access_token).toBeTruthy();\n    expect(tokData.refresh_token).toBeTruthy();
 
     // Code replay rejected
     const replayRes = await call("/token", {
@@ -181,6 +181,29 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     const sseLine = (await mcpTools.text()).split("\n").find((l) => l.startsWith("data: "))!;
     const tools = JSON.parse(sseLine.slice(6)).result.tools;
     expect(tools).toHaveLength(22);
+
+    // Agent-scoped health reports current session and OAuth token lifecycle without exposing token values.
+    const connectionHealth = await call("/v1/connection/health", { headers: { authorization: `Bearer ${gpt.token}` } });
+    expect(connectionHealth.status).toBe(200);
+    expect((await connectionHealth.json() as any).oauth.active_access_tokens).toBeGreaterThan(0);
+
+    // Refresh token rotation: old token cannot be reused; reuse revokes the family.
+    const refreshed = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tokData.refresh_token, client_id: client.client_id, resource: "https://devcol.test/mcp" }).toString(),
+    });
+    expect(refreshed.status).toBe(200);
+    const refreshedData = await refreshed.json() as any;
+    expect(refreshedData.refresh_token).toBeTruthy();
+    expect(refreshedData.refresh_token).not.toBe(tokData.refresh_token);
+
+    const refreshReplay = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tokData.refresh_token, client_id: client.client_id }).toString(),
+    });
+    expect(refreshReplay.status).toBe(400);
 
     // 6. Legacy Antigravity dca_ token still works on /mcp
     const antiMcp = await call("/mcp", {
