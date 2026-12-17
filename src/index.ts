@@ -329,8 +329,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (sessionId && !(await requireActiveSession(env, actor, projectId, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 403);
     const recipientSessionId = typeof data.recipient_session_id === "string" ? data.recipient_session_id : null;
     if (recipientSessionId) {
-      const recipientSession = await env.DB.prepare("SELECT id FROM agent_sessions WHERE id=? AND organization_id=? AND project_id=? AND status='active'").bind(recipientSessionId, org, projectId).first();
+      const recipientSession = await env.DB.prepare("SELECT id,agent_id FROM agent_sessions WHERE id=? AND organization_id=? AND project_id=? AND status='active'").bind(recipientSessionId, org, projectId).first<{ id: string; agent_id: string }>();
       if (!recipientSession) return json({ error: "RECIPIENT_SESSION_NOT_IN_PROJECT" }, 400);
+      if (recipientId && recipientSession.agent_id !== recipientId) return json({ error: "RECIPIENT_SESSION_AGENT_MISMATCH" }, 400);
     }
     const messageId = id();
     await env.DB.prepare("INSERT INTO messages (id,organization_id,project_id,task_id,sender_agent_id,recipient_agent_id,body,sender_session_id,recipient_session_id) VALUES (?,?,?,?,?,?,?,?,?)")
@@ -344,8 +345,11 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (!projectId) return json({error:"PROJECT_ID_REQUIRED"},400);
     const sessionId = url.searchParams.get("session_id");
     if (!sessionId || !(await requireActiveSession(env, actor, projectId, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 403);
-    const rows = await env.DB.prepare("SELECT m.* FROM messages m JOIN project_agents pa ON pa.project_id=m.project_id WHERE m.organization_id=? AND m.project_id=? AND pa.agent_id=? AND (m.recipient_agent_id IS NULL OR m.recipient_agent_id=?) AND (m.recipient_session_id IS NULL OR m.recipient_session_id=?) AND (m.sender_session_id IS NULL OR m.sender_session_id=? OR m.recipient_session_id=?) ORDER BY m.created_at DESC LIMIT 100")
-      .bind(org,projectId,actor.id,actor.id,sessionId,sessionId,sessionId).all();
+    // Sender history is visible in its originating session. Direct messages are
+    // visible to the addressed Agent; broadcasts are visible to every project member.
+    // recipient_session_id narrows delivery to one specific active recipient session.
+    const rows = await env.DB.prepare("SELECT * FROM (SELECT m.* FROM messages m JOIN project_agents pa ON pa.project_id=m.project_id WHERE m.organization_id=? AND m.project_id=? AND pa.agent_id=? AND ((m.sender_agent_id=? AND (m.sender_session_id IS NULL OR m.sender_session_id=?)) OR ((m.recipient_agent_id IS NULL OR m.recipient_agent_id=?) AND (m.recipient_session_id IS NULL OR m.recipient_session_id=?))) ORDER BY m.created_at DESC LIMIT 100) ORDER BY created_at ASC")
+      .bind(org,projectId,actor.id,actor.id,sessionId,actor.id,sessionId).all();
     return json({messages:rows.results});
   }
 

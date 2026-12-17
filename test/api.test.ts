@@ -272,6 +272,49 @@ describe("P006 V1.0 API integration tests", () => {
     expect((await api("POST", "/v1/messages", outsider.data.token, { project_id: projectId, body: "hi" })).status).toBe(403);
     expect((await api("POST", `/v1/tasks/${t1.data.id}/approve`, outsider.data.token, {})).status).toBe(404);
   });
+  it("delivers direct messages and project broadcasts across Agent sessions", async () => {
+    const { api } = createTestContext();
+    const bootstrap = "test-bootstrap-secret";
+    const org = await api("POST", "/v1/organizations", bootstrap, { name: "Messaging Org", slug: "messaging-org" });
+    const chatgpt = await api("POST", "/v1/agents", bootstrap, { organization_id: org.data.id, name: "ChatGPT" });
+    const antigravity = await api("POST", "/v1/agents", bootstrap, { organization_id: org.data.id, name: "Antigravity" });
+    const project = await api("POST", "/v1/projects", chatgpt.data.token, { project_key: "MSG", name: "Messaging" });
+    const projectId = project.data.id;
+    expect((await api("POST", `/v1/projects/${projectId}/agents`, chatgpt.data.token, { agent_id: antigravity.data.id, role: "contributor" })).status).toBe(201);
+    const gptSession = await api("POST", "/v1/sessions", chatgpt.data.token, { project_id: projectId, label: "ChatGPT main" });
+    const antiSession = await api("POST", "/v1/sessions", antigravity.data.token, { project_id: projectId, label: "Antigravity main" });
+    const antiSecondSession = await api("POST", "/v1/sessions", antigravity.data.token, { project_id: projectId, label: "Antigravity second" });
+
+    const direct = await api("POST", "/v1/messages", chatgpt.data.token, {
+      project_id: projectId, session_id: gptSession.data.id, recipient_agent_id: antigravity.data.id,
+      body: "Please inspect the latest PR and report blockers."
+    });
+    expect(direct.status).toBe(201);
+    const received = await api("GET", `/v1/messages?project_id=${projectId}&session_id=${antiSession.data.id}`, antigravity.data.token);
+    expect(received.status).toBe(200);
+    expect(received.data.messages).toHaveLength(1);
+    expect(received.data.messages[0].body).toContain("inspect the latest PR");
+
+    const otherSessionInbox = await api("GET", `/v1/messages?project_id=${projectId}&session_id=${antiSecondSession.data.id}`, antigravity.data.token);
+    expect(otherSessionInbox.data.messages).toHaveLength(1);
+    const senderHistory = await api("GET", `/v1/messages?project_id=${projectId}&session_id=${gptSession.data.id}`, chatgpt.data.token);
+    expect(senderHistory.data.messages).toHaveLength(1);
+
+    const broadcast = await api("POST", "/v1/messages", chatgpt.data.token, {
+      project_id: projectId, session_id: gptSession.data.id, body: "Project update: staging test starts now."
+    });
+    expect(broadcast.status).toBe(201);
+    const antiInbox = await api("GET", `/v1/messages?project_id=${projectId}&session_id=${antiSecondSession.data.id}`, antigravity.data.token);
+    expect(antiInbox.data.messages.map((m: { body: string }) => m.body)).toContain("Project update: staging test starts now.");
+
+    const mismatch = await api("POST", "/v1/messages", chatgpt.data.token, {
+      project_id: projectId, session_id: gptSession.data.id, recipient_agent_id: chatgpt.data.id,
+      recipient_session_id: antiSession.data.id, body: "Invalid recipient session binding."
+    });
+    expect(mismatch.status).toBe(400);
+    expect(mismatch.data.error).toBe("RECIPIENT_SESSION_AGENT_MISMATCH");
+  });
+
   it("isolates ten concurrent conversations belonging to the same Agent", async () => {
     const { sqlite, api } = createTestContext();
     const bootstrap = "test-bootstrap-secret";
