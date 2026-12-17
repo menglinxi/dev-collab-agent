@@ -115,6 +115,12 @@ describe("public self-enrollment", () => {
     }), { status: 200, headers: { "content-type": "application/json" } })));
 
     db.prepare("INSERT INTO organizations (id,name,slug) VALUES (?,?,?)").run("existing-org", "Existing", "existing");
+    db.prepare("INSERT INTO agents (id,organization_id,name,kind,token_hash) VALUES (?,?,?,?,?)")
+      .run("existing-owner", "existing-org", "Existing Owner", "owner", sha256("existing-agent-token"));
+    db.prepare("INSERT INTO projects (id,organization_id,project_key,name) VALUES (?,?,?,?)")
+      .run("existing-project", "existing-org", "EXIST", "Existing Private Project");
+    db.prepare("INSERT INTO project_agents (project_id,agent_id,role) VALUES (?,?,?)")
+      .run("existing-project", "existing-owner", "owner");
     const response = await enroll(env);
     expect(response.status).toBe(201);
     const data = await response.json() as any;
@@ -142,6 +148,16 @@ describe("public self-enrollment", () => {
     const toolsText = await toolsResponse.text();
     const toolsData = JSON.parse(toolsText.split(/\r?\n/).find((line) => line.startsWith("data:"))!.slice(5).trim());
     expect(toolsData.result.tools.some((tool: any) => tool.name === "devcollab_create_project")).toBe(true);
+
+    const projectsResponse = await worker.fetch(new Request("https://devcol.pavoflow.ai/mcp", {
+      method: "POST", headers: { ...mcpHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: {
+        name: "devcollab_list_projects", arguments: {},
+      } }),
+    }), env, {} as ExecutionContext);
+    const projectsText = await projectsResponse.text();
+    const projectsData = JSON.parse(projectsText.split(/\\r?\\n/).find((line) => line.startsWith("data:"))!.slice(5).trim());
+    expect(JSON.parse(projectsData.result.content[0].text).projects).toEqual([]);
 
     const projectResponse = await worker.fetch(new Request("https://devcol.pavoflow.ai/mcp", {
       method: "POST", headers: { ...mcpHeaders, "content-type": "application/json" },
@@ -212,8 +228,13 @@ describe("public self-enrollment", () => {
     const allowedOtherIp = await enroll(env, "203.0.113.11", "valid-other-ip");
     expect(allowedOtherIp.status).toBe(201);
 
+    const ipv6First = await enroll(env, "2001:db8:abcd:12::1", "ipv6-first");
+    const ipv6Second = await enroll(env, "2001:db8:abcd:12:ffff::99", "ipv6-second");
+    expect(ipv6First.status).toBe(201);
+    expect(ipv6Second.status).toBe(201);
+
     const counts = db.prepare("SELECT successful_count FROM public_enrollment_daily_quotas ORDER BY ip_hash").all() as any[];
-    expect(counts.map((row) => row.successful_count).sort()).toEqual([1, 10]);
+    expect(counts.map((row) => row.successful_count).sort((a, b) => a - b)).toEqual([1, 2, 10]);
     const rows = db.prepare("SELECT ip_hash FROM public_enrollment_daily_quotas").all() as Array<{ip_hash:string}>;
     expect(rows.every((row) => !row.ip_hash.includes("203.0.113."))).toBe(true);
   });
@@ -242,6 +263,12 @@ describe("public self-enrollment", () => {
       body: JSON.stringify({ turnstile_token: "x" }),
     }), env, {} as ExecutionContext);
     expect(crossOrigin.status).toBe(403);
+
+    const missingIp = await worker.fetch(new Request("https://devcol.pavoflow.ai/api/public-enrollment", {
+      method: "POST", headers: { origin: "https://devcol.pavoflow.ai", "content-type": "application/json" },
+      body: JSON.stringify({ turnstile_token: "x" }),
+    }), env, {} as ExecutionContext);
+    expect(missingIp.status).toBe(400);
     const get = await worker.fetch(new Request("https://devcol.pavoflow.ai/api/public-enrollment"), env, {} as ExecutionContext);
     expect(get.status).toBe(405);
   });
