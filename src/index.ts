@@ -89,7 +89,7 @@ function randomCapability(prefix: string): string {
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
   const encoded = btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(""))
-    .replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
+    .replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
   return prefix + encoded;
 }
 
@@ -274,7 +274,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     }, 201);
   }
 
-  const controllerSessionClose = url.pathname.match(/^\\/v1\\/controller-sessions\\/([^/]+)\\/close$/);
+  const controllerSessionClose = url.pathname.match(new RegExp("^/v1/controller-sessions/([^/]+)/close$"));
   if (controllerSessionClose && request.method === "POST") {
     const data = await body(request);
     const session = await requireControllerSession(
@@ -741,10 +741,10 @@ async function handle(request: Request, env: Env): Promise<Response> {
         .bind(resultSha, commitUrl, testSummary, JSON.stringify(evidence), reportedAt, reportMatch[1], org, actor.id, sessionId, claimId, reportedAt),
       env.DB.prepare(
         "INSERT INTO messages (id,organization_id,project_id,task_id,sender_agent_id,recipient_agent_id,body,recipient_controller_session_id) " +
-        "SELECT ?,t.organization_id,t.project_id,t.id,?,?,?,t.origin_controller_session_id FROM tasks t " +
+        "SELECT ?,t.organization_id,t.project_id,t.id,?,cs.controller_agent_id,?,t.origin_controller_session_id FROM tasks t " +
         "JOIN controller_sessions cs ON cs.id=t.origin_controller_session_id AND cs.status='active' " +
         "WHERE t.id=? AND t.organization_id=? AND t.claimed_by_agent_id=? AND t.claimed_session_id=? AND t.claim_id=? AND t.lease_expires_at>? AND t.result_sha=? AND t.updated_at=?"
-      ).bind(id(), actor.id, null, reportBody, reportMatch[1], org, actor.id, sessionId, claimId, reportedAt, resultSha, reportedAt),
+      ).bind(id(), actor.id, reportBody, reportMatch[1], org, actor.id, sessionId, claimId, reportedAt, resultSha, reportedAt),
       env.DB.prepare("INSERT INTO audit_events (id,organization_id,actor_type,actor_id,action,resource_type,resource_id,metadata_json) VALUES (?,?, 'agent',?,'task.reported','task',?,?)")
         .bind(id(), org, actor.id, reportMatch[1], JSON.stringify({ result_sha: resultSha, has_commit_url: Boolean(commitUrl), evidence_count: evidence.length }))
     ]);
