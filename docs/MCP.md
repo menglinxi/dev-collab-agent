@@ -69,3 +69,38 @@ The placeholder host and token must be replaced with values from the approved St
 - Use a separate Agent identity for ChatGPT, Antigravity, and other clients so credentials can be independently revoked.
 - This phase uses existing Agent tokens for service-to-service MCP access. OAuth 2.1 authorization, user consent, and ChatGPT App directory readiness are a later phase and are not claimed as implemented.
 - Do not configure or deploy against Production during Staging validation.
+
+
+# DevCollab MCP OAuth 2.1 (ChatGPT)
+
+The MCP endpoint supports the existing dedicated Agent bearer token flow and an OAuth 2.1 authorization-code flow with PKCE S256.
+
+## ChatGPT connection
+
+1. Add a custom MCP server at `https://devcol.pavoflow.ai/mcp`.
+2. Select **OAuth** (not anonymous access).
+3. ChatGPT discovers the protected-resource and authorization-server metadata and dynamically registers its OAuth client.
+4. During authorization, enter the dedicated ChatGPT Agent token for Agent `39dc7e36-26c7-404c-af97-abe66b3be381`.
+5. The authorization server exchanges that proof for a short-lived OAuth access token. The Agent token is never returned to ChatGPT and is not stored in plaintext by the Worker.
+6. ChatGPT uses the OAuth access token for MCP calls. All tool calls continue through the existing Agent and project-membership authorization checks.
+
+## OAuth endpoints
+
+- `GET /.well-known/oauth-protected-resource` (RFC 9728)
+- `GET /.well-known/oauth-authorization-server` (RFC 8414)
+- `POST /register` (public-client dynamic registration; no client secret)
+- `GET|POST /authorize` (Agent-token proof and user authorization)
+- `POST /token` (authorization-code exchange with PKCE S256)
+
+The authorization code expires after five minutes and is single-use. Access tokens expire after one hour and are stored only as SHA-256 hashes. Tokens are audience-bound to the MCP resource. Redirect URIs must be HTTPS ChatGPT domains. The OAuth authorization page requires the user to enter the dedicated Agent token; do not enter a Bootstrap administrator token or the Antigravity token.
+
+## Deployment
+
+Apply migration `0006_oauth21.sql` to Staging before deploying this Worker revision. No new Worker secret is required. Do not apply this migration to Production. Keep the existing Antigravity Agent token unchanged.
+
+## Security notes
+
+- OAuth does not grant additional project roles; it maps to the selected existing Agent identity.
+- Revoking the underlying Agent disables OAuth authentication because every MCP request re-checks the Agent status.
+- Anonymous access is not enabled.
+- The authorization server currently issues one-hour access tokens; reconnect/re-authorize after expiry.
