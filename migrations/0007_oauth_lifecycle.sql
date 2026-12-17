@@ -53,3 +53,5 @@ CREATE INDEX idx_oauth_access_client_agent ON oauth_access_tokens(client_id, age
 
 ALTER TABLE oauth_access_tokens ADD COLUMN family_id TEXT;
 CREATE INDEX idx_oauth_access_family ON oauth_access_tokens(family_id, revoked_at);
+
+ALTER TABLE oauth_authorization_codes ADD COLUMN scope TEXT NOT NULL DEFAULT 'devcollab';
