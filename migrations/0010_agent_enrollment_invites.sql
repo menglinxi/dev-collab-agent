@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS agent_enrollment_invites (
   role TEXT NOT NULL DEFAULT 'contributor' CHECK(role = 'contributor'),
   expires_at TEXT NOT NULL,
   consumed_at TEXT,
-  redeemed_agent_id TEXT UNIQUE REFERENCES agents(id),
+  redeemed_agent_id TEXT UNIQUE REFERENCES agents(id) DEFERRABLE INITIALLY DEFERRED,
   revoked_at TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   CHECK (
