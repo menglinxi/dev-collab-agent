@@ -60,7 +60,7 @@ export async function handleOAuth(request:Request, env:Env):Promise<Response|nul
   }
   if(!client || !JSON.parse(client.redirect_uris_json).includes(redirect) || !allowedRedirect(redirect) || !state || !scope.split(" ").includes("devcollab") || scope.split(" ").some(s=>!["devcollab","offline_access"].includes(s)) || !/^[A-Za-z0-9_-]{43,128}$/.test(challenge) || method!=="S256" || resource!==origin+"/mcp") return json({error:"invalid_request"},400);
   const hidden=(k:string,v:string)=>`<input type="hidden" name="${k}" value="${esc(v)}">`;
-  return html(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Authorize DevCollab</title><main style="font:16px system-ui;max-width:480px;margin:10vh auto;padding:24px"><h2>Connect ${esc(client.client_name)}</h2><p>Enter the dedicated DevCollab Agent token for your ChatGPT Agent. It is used only to authorize this connection and is never returned to ChatGPT.</p><form method="post" action="/authorize">${hidden("client_id",clientId)}${hidden("redirect_uri",redirect)}${hidden("state",state)}${hidden("code_challenge",challenge)}${hidden("resource",resource)}${hidden("scope",scope)}<label>ChatGPT Agent Token<br><input name="agent_token" type="password" autocomplete="off" required style="box-sizing:border-box;width:100%;padding:12px;margin:8px 0"></label><button style="padding:12px 20px">Authorize</button></form></main>`);
+  return html(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Authorize DevCollab</title><main style="font:16px system-ui;max-width:480px;margin:10vh auto;padding:24px"><h2>Connect ${esc(client.client_name)}</h2><p>Enter the dedicated DevCollab Agent Token for your agent. It is used only to authorize this connection and is never returned to the OAuth client.</p><form method="post" action="/authorize">${hidden("client_id",clientId)}${hidden("redirect_uri",redirect)}${hidden("state",state)}${hidden("code_challenge",challenge)}${hidden("resource",resource)}${hidden("scope",scope)}<label>DevCollab Agent Token<br><input name="agent_token" type="password" autocomplete="off" required style="box-sizing:border-box;width:100%;padding:12px;margin:8px 0"></label><button style="padding:12px 20px">Authorize</button></form></main>`);
  }
  if(path==="/authorize" && request.method==="POST") {
   const f=await request.formData(), get=(k:string)=>String(f.get(k)||"");
@@ -69,12 +69,12 @@ export async function handleOAuth(request:Request, env:Env):Promise<Response|nul
   if(!client || !JSON.parse(client.redirect_uris_json).includes(redirect) || !allowedRedirect(redirect) || resource!==origin+"/mcp") return json({error:"invalid_request"},400);
   const agent=await env.DB.prepare("SELECT id FROM agents WHERE token_hash=? AND status!='revoked'").bind(await hash(token)).first<{id:string}>();
   const hidden=(k:string,v:string)=>`<input type="hidden" name="${k}" value="${esc(v)}">`;
-  const retryForm=(message:string)=>html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>DevCollab authorization</title><main style="font:16px system-ui;max-width:520px;margin:10vh auto;padding:28px;color:#172033"><h1 style="color:#b42318">Authorization not completed</h1><p>${esc(message)}</p><p>Check that you entered the dedicated ChatGPT Agent token and that it has not been revoked.</p><form method="post" action="/authorize">${hidden("client_id",clientId)}${hidden("redirect_uri",redirect)}${hidden("state",state)}${hidden("code_challenge",challenge)}${hidden("resource",resource)}${hidden("scope",scope)}<label>ChatGPT Agent Token<br><input name="agent_token" type="password" autocomplete="off" required style="box-sizing:border-box;width:100%;padding:12px;margin:8px 0"></label><button style="padding:12px 20px">Try again</button></form></main></html>`);
+  const retryForm=(message:string)=>html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>DevCollab authorization</title><main style="font:16px system-ui;max-width:520px;margin:10vh auto;padding:28px;color:#172033"><h1 style="color:#b42318">Authorization not completed</h1><p>${esc(message)}</p><p>Check that you entered the dedicated DevCollab Agent Token and that it has not been revoked.</p><form method="post" action="/authorize">${hidden("client_id",clientId)}${hidden("redirect_uri",redirect)}${hidden("state",state)}${hidden("code_challenge",challenge)}${hidden("resource",resource)}${hidden("scope",scope)}<label>DevCollab Agent Token<br><input name="agent_token" type="password" autocomplete="off" required style="box-sizing:border-box;width:100%;padding:12px;margin:8px 0"></label><button style="padding:12px 20px">Try again</button></form></main></html>`);
   if(!agent) return retryForm("The token is invalid or revoked. No authorization was granted.");
   const code=random(32),expires=new Date(Date.now()+300000).toISOString();
   await env.DB.prepare("INSERT INTO oauth_authorization_codes(code_hash,client_id,agent_id,redirect_uri,code_challenge,resource,expires_at,scope) VALUES(?,?,?,?,?,?,?,?)").bind(await hash(code),clientId,agent.id,redirect,challenge,resource,expires,scope).run();
   const callback=redirect+(redirect.includes("?")?"&":"?")+"code="+encodeURIComponent(code)+"&state="+encodeURIComponent(state);
-  return html(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="refresh" content="2;url=${esc(callback)}"><title>DevCollab connected</title></head><body><main style="font:16px system-ui;max-width:520px;margin:12vh auto;padding:28px;text-align:center;color:#172033"><div style="font-size:52px;color:#16803c">✓</div><h1 style="color:#16803c">Authorization successful</h1><p>Your ChatGPT Agent token was verified. DevCollab has approved this connection.</p><p>You will be returned to ChatGPT automatically in a moment.</p><p><a href="${esc(callback)}" style="display:inline-block;background:#1677ff;color:white;text-decoration:none;padding:12px 22px;border-radius:8px">Return to ChatGPT now</a></p><p style="font-size:13px;color:#667085">If you are not redirected, use the button above. You may close this page after returning to ChatGPT.</p></main></body></html>`);
+  return html(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="refresh" content="2;url=${esc(callback)}"><title>DevCollab connected</title></head><body><main style="font:16px system-ui;max-width:520px;margin:12vh auto;padding:28px;text-align:center;color:#172033"><div style="font-size:52px;color:#16803c">✓</div><h1 style="color:#16803c">Authorization successful</h1><p>Your DevCollab Agent Token was verified. DevCollab has approved this connection.</p><p>You will be returned to your client automatically in a moment.</p><p><a href="${esc(callback)}" style="display:inline-block;background:#1677ff;color:white;text-decoration:none;padding:12px 22px;border-radius:8px">Return to ChatGPT now</a></p><p style="font-size:13px;color:#667085">If you are not redirected, use the button above. You may close this page after returning to your client.</p></main></body></html>`);
  }
  if(path==="/token" && request.method==="POST") {
   let getParam: (k: string) => string;
@@ -114,13 +114,39 @@ export async function handleOAuth(request:Request, env:Env):Promise<Response|nul
  if(request.method==="POST" && path==="/revoke") {
   const ct=request.headers.get("content-type")||"", form=ct.includes("application/json")?await request.json().catch(()=>({})):await request.formData();
   const get=(k:string)=>String(form instanceof FormData?form.get(k)||"":(form as Record<string,unknown>)[k]||"");
-  const token=get("token"); if(token) { const h=await hash(token),stamp=new Date().toISOString(); await env.DB.batch([env.DB.prepare("UPDATE oauth_access_tokens SET revoked_at=? WHERE token_hash=?").bind(stamp,h),env.DB.prepare("UPDATE oauth_refresh_tokens SET revoked_at=? WHERE token_hash=? OR family_id=(SELECT family_id FROM oauth_refresh_tokens WHERE token_hash=?)").bind(stamp,h,h),env.DB.prepare("UPDATE oauth_access_tokens SET revoked_at=? WHERE family_id=(SELECT family_id FROM oauth_refresh_tokens WHERE token_hash=?)").bind(stamp,h)]); }
+  const token=get("token").trim();
+  if(token) {
+   const h=await hash(token),stamp=new Date().toISOString();
+   const [accRow,refRow]=await Promise.all([
+    env.DB.prepare("SELECT family_id FROM oauth_access_tokens WHERE token_hash=?").bind(h).first<{family_id:string|null}>(),
+    env.DB.prepare("SELECT family_id FROM oauth_refresh_tokens WHERE token_hash=?").bind(h).first<{family_id:string|null}>(),
+   ]);
+   const familyId=accRow?.family_id ?? refRow?.family_id ?? null;
+   if(familyId) {
+    await env.DB.batch([
+     env.DB.prepare("UPDATE oauth_access_tokens SET revoked_at=? WHERE (token_hash=? OR family_id=?) AND revoked_at IS NULL").bind(stamp,h,familyId),
+     env.DB.prepare("UPDATE oauth_refresh_tokens SET revoked_at=? WHERE (token_hash=? OR family_id=?) AND revoked_at IS NULL").bind(stamp,h,familyId),
+    ]);
+   } else {
+    await env.DB.batch([
+     env.DB.prepare("UPDATE oauth_access_tokens SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL").bind(stamp,h),
+     env.DB.prepare("UPDATE oauth_refresh_tokens SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL").bind(stamp,h),
+    ]);
+   }
+  }
   return json({},200);
  }
  return null;
 }
 
-export async function authenticateOAuthToken(token:string,env:Env,resource:string):Promise<{id:string}|null>{
- const row=await env.DB.prepare("SELECT agent_id FROM oauth_access_tokens WHERE token_hash=? AND resource=? AND expires_at>? AND revoked_at IS NULL AND scope LIKE ?").bind(await hash(token),resource,new Date().toISOString(),"%devcollab%").first<{agent_id:string}>();
- return row?{id:row.agent_id}:null;
+export type OAuthAuthContext = {
+ id: string;
+ client_id: string;
+ client_name: string | null;
+ family_id: string | null;
+};
+
+export async function authenticateOAuthToken(token:string,env:Env,resource:string):Promise<OAuthAuthContext|null>{
+ const row=await env.DB.prepare("SELECT t.agent_id,t.client_id,t.family_id,c.client_name FROM oauth_access_tokens t LEFT JOIN oauth_clients c ON c.client_id=t.client_id WHERE t.token_hash=? AND t.resource=? AND t.expires_at>? AND t.revoked_at IS NULL AND t.scope LIKE ?").bind(await hash(token),resource,new Date().toISOString(),"%devcollab%").first<{agent_id:string;client_id:string;family_id:string|null;client_name:string|null}>();
+ return row?{id:row.agent_id,client_id:row.client_id,client_name:row.client_name??null,family_id:row.family_id??null}:null;
 }
