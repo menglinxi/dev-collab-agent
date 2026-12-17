@@ -61,7 +61,7 @@ function createD1FromSqlite(db: DatabaseSync): D1Database {
 
 function createTestContext() {
   const sqlite = new DatabaseSync(":memory:");
-  for (const file of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql"]) {
+  for (const file of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql"]) {
     sqlite.exec(readFileSync(resolve("migrations", file), "utf8"));
   }
   const env: Env = {
@@ -70,7 +70,12 @@ function createTestContext() {
     ENVIRONMENT: "test",
   };
   const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+  const sessionByToken = new Map<string, string>();
   async function api(method: string, path: string, token?: string, body?: unknown) {
+    if (token && body && typeof body === "object" && !Array.isArray(body) &&
+        (path === "/v1/tasks/claim" || /^\/v1\/tasks\/[^/]+\/(status|lease|report)$/.test(path))) {
+      body = { ...(body as Record<string, unknown>), session_id: (body as Record<string, unknown>).session_id ?? sessionByToken.get(token) };
+    }
     const headers: Record<string, string> = {};
     if (token) headers.authorization = `Bearer ${token}`;
     if (body !== undefined) headers["content-type"] = "application/json";
@@ -86,12 +91,12 @@ function createTestContext() {
     const data = await res.json().catch(() => ({}));
     return { status: res.status, data: data as Record<string, any> };
   }
-  return { sqlite, api };
+  return { sqlite, api, sessionByToken };
 }
 
 describe("P006 V1.0 API integration tests", () => {
   it("enforces concurrent claim, lease renewal, expired claim fencing, retry policy, strict commit URL, reviewer gate, and cross-org isolation", async () => {
-    const { sqlite, api } = createTestContext();
+    const { sqlite, api, sessionByToken } = createTestContext();
     const BOOTSTRAP = "test-bootstrap-secret";
 
     // Bootstrap Org A + ChatGPT (owner) + Antigravity (contributor) + Reviewer + Reader
@@ -106,10 +111,20 @@ describe("P006 V1.0 API integration tests", () => {
     const proj = await api("POST", "/v1/projects", gpt.data.token, { project_key: "P006", name: "DevCollab" });
     expect(proj.status).toBe(201);
     const projectId = proj.data.id;
-
     expect((await api("POST", `/v1/projects/${projectId}/agents`, gpt.data.token, { agent_id: anti.data.id, role: "contributor" })).status).toBe(201);
     expect((await api("POST", `/v1/projects/${projectId}/agents`, gpt.data.token, { agent_id: reviewer.data.id, role: "reviewer" })).status).toBe(201);
     expect((await api("POST", `/v1/projects/${projectId}/agents`, gpt.data.token, { agent_id: reader.data.id, role: "reader" })).status).toBe(201);
+
+    for (const agent of [gpt, anti, reviewer, reader]) {
+      const createdSession = await api("POST", "/v1/sessions", agent.data.token, { project_id: projectId, label: agent.data.name + " test conversation" });
+      expect(createdSession.status).toBe(201);
+      sessionByToken.set(agent.data.token, createdSession.data.id);
+    }
+
+    // A second conversation for the same Agent must remain a distinct session.
+    const secondGptSession = await api("POST", "/v1/sessions", gpt.data.token, { project_id: projectId, label: "ChatGPT second conversation" });
+    expect(secondGptSession.status).toBe(201);
+    expect(secondGptSession.data.id).not.toBe(sessionByToken.get(gpt.data.token));
 
     // 1. Concurrent claim: 2 agents race for 1 READY task
     const t1 = await api("POST", `/v1/projects/${projectId}/tasks`, gpt.data.token, {
@@ -224,12 +239,131 @@ describe("P006 V1.0 API integration tests", () => {
     const approvedCount = (sqlite.prepare("SELECT count(*) as c FROM audit_events WHERE resource_id = ? AND action = 'task.approved'").get(t1.data.id) as { c: number }).c;
     expect(approvedCount).toBe(1);
 
+    // 7. Same-Agent cross-session fencing and session recovery.
+    const t2 = await api("POST", `/v1/projects/${projectId}/tasks`, gpt.data.token, {
+      task_key: "T-002",
+      title: "Session fencing",
+      assigned_agent_id: gpt.data.id,
+    });
+    expect(t2.status).toBe(201);
+    const gptClaim = await api("POST", "/v1/tasks/claim", gpt.data.token, { project_id: projectId });
+    expect(gptClaim.data.task.id).toBe(t2.data.id);
+    const wrongSessionUpdate = await api("POST", `/v1/tasks/${t2.data.id}/status`, gpt.data.token, {
+      status: "IN_PROGRESS",
+      claim_id: gptClaim.data.task.claim_id,
+      session_id: secondGptSession.data.id,
+    });
+    expect(wrongSessionUpdate.status).toBe(409);
+    expect(wrongSessionUpdate.data.error).toBe("CLAIM_INVALID_OR_EXPIRED");
+    const resume = await api("POST", `/v1/sessions/${sessionByToken.get(gpt.data.token)}/resume`, gpt.data.token, {});
+    expect(resume.status).toBe(200);
+    expect(resume.data.status).toBe("active");
+    const rightSessionUpdate = await api("POST", `/v1/tasks/${t2.data.id}/status`, gpt.data.token, {
+      status: "IN_PROGRESS",
+      claim_id: gptClaim.data.task.claim_id,
+    });
+    expect(rightSessionUpdate.status).toBe(200);
+
     // 7. Cross-organization isolation
     const orgB = await api("POST", "/v1/organizations", BOOTSTRAP, { name: "Org B", slug: "org-b" });
     const outsider = await api("POST", "/v1/agents", BOOTSTRAP, { organization_id: orgB.data.id, name: "Outsider" });
     expect((await api("GET", `/v1/projects/${projectId}`, outsider.data.token)).status).toBe(404);
-    expect((await api("GET", `/v1/tasks?project_id=${projectId}`, outsider.data.token)).data.tasks).toEqual([]);
+    expect((await api("GET", `/v1/tasks?project_id=${projectId}`, outsider.data.token)).status).toBe(403);
     expect((await api("POST", "/v1/messages", outsider.data.token, { project_id: projectId, body: "hi" })).status).toBe(403);
     expect((await api("POST", `/v1/tasks/${t1.data.id}/approve`, outsider.data.token, {})).status).toBe(404);
   });
+  it("isolates ten concurrent conversations belonging to the same Agent", async () => {
+    const { sqlite, api } = createTestContext();
+    const bootstrap = "test-bootstrap-secret";
+    const org = await api("POST", "/v1/organizations", bootstrap, { name: "Parallel Org", slug: "parallel-org" });
+    const agent = await api("POST", "/v1/agents", bootstrap, { organization_id: org.data.id, name: "ChatGPT" });
+    const project = await api("POST", "/v1/projects", agent.data.token, { project_key: "PARALLEL", name: "Parallel Sessions" });
+    const projectId = project.data.id;
+    const sessions: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const created = await api("POST", "/v1/sessions", agent.data.token, { project_id: projectId, label: "conversation-" + i });
+      expect(created.status).toBe(201);
+      sessions.push(created.data.id as string);
+    }
+    for (let i = 0; i < 10; i++) {
+      const task = await api("POST", `/v1/projects/${projectId}/tasks`, agent.data.token, {
+        task_key: "PAR-" + String(i + 1).padStart(2, "0"),
+        title: "Parallel task " + i,
+        assigned_agent_id: agent.data.id,
+      });
+      expect(task.status).toBe(201);
+    }
+    const claims = await Promise.all(sessions.map((session_id) =>
+      api("POST", "/v1/tasks/claim", agent.data.token, { project_id: projectId, session_id, lease_seconds: 120 })
+    ));
+    expect(claims.every((claim) => claim.status === 200 && claim.data.task)).toBe(true);
+    const taskIds = claims.map((claim) => claim.data.task.id);
+    expect(new Set(taskIds).size).toBe(10);
+    const rows = sqlite.prepare("SELECT id,claimed_session_id FROM tasks WHERE project_id=?").all(projectId) as Array<{id:string;claimed_session_id:string}>;
+    expect(rows).toHaveLength(10);
+    expect(new Set(rows.map((row) => row.claimed_session_id)).size).toBe(10);
+    for (let i = 0; i < claims.length; i++) {
+      const row = rows.find((item) => item.id === claims[i].data.task.id);
+      expect(row?.claimed_session_id).toBe(sessions[i]);
+      expect(claims[i].data.task.claimed_session_id).toBe(sessions[i]);
+    }
+  });
+
+  it("creates a successor session with a durable packet and transfers an active task claim", async () => {
+    const { sqlite, api } = createTestContext();
+    const bootstrap = "test-bootstrap-secret";
+    const org = await api("POST", "/v1/organizations", bootstrap, { name: "Handoff Org", slug: "handoff-org" });
+    const agent = await api("POST", "/v1/agents", bootstrap, { organization_id: org.data.id, name: "Antigravity" });
+    const project = await api("POST", "/v1/projects", agent.data.token, { project_key: "HANDOFF", name: "Handoff" });
+    const projectId = project.data.id;
+    const source = await api("POST", "/v1/sessions", agent.data.token, { project_id: projectId, label: "long-running" });
+    const task = await api("POST", `/v1/projects/${projectId}/tasks`, agent.data.token, {
+      task_key: "HAND-001", title: "Continue after context rollover", assigned_agent_id: agent.data.id
+    });
+    const claim = await api("POST", "/v1/tasks/claim", agent.data.token, {
+      project_id: projectId, session_id: source.data.id, lease_seconds: 120
+    });
+    expect(claim.data.task.id).toBe(task.data.id);
+    const packet = {
+      objective: "Finish HAND-001",
+      completed: ["Repository inspected", "Implementation started"],
+      remaining: ["Complete implementation", "Run tests"],
+      next_action: "Continue from the current branch and inspect the working tree."
+    };
+    const handed = await api("POST", `/v1/sessions/${source.data.id}/handoff`, agent.data.token, {
+      reason: "context_threshold", context_used_tokens: 150000, context_window_tokens: 200000,
+      task_id: task.data.id, claim_id: claim.data.task.claim_id, packet
+    });
+    expect(handed.status).toBe(200);
+    expect(handed.data.session_id).toBeTruthy();
+    expect(handed.data.session_id).not.toBe(source.data.id);
+    expect(handed.data.claim_id).not.toBe(claim.data.task.claim_id);
+    // Simulate a lost HTTP response followed by a Stop-hook retry. The original
+    // successor and fencing token must be returned; no second session is created.
+    const replay = await api("POST", `/v1/sessions/${source.data.id}/handoff`, agent.data.token, {
+      reason: "context_threshold", context_used_tokens: 150000, context_window_tokens: 200000,
+      task_id: task.data.id, claim_id: claim.data.task.claim_id, packet
+    });
+    expect(replay.status).toBe(200);
+    expect(replay.data.idempotent_replay).toBe(true);
+    expect(replay.data.handoff_id).toBe(handed.data.handoff_id);
+    expect(replay.data.session_id).toBe(handed.data.session_id);
+    expect(replay.data.claim_id).toBe(handed.data.claim_id);
+    expect(sqlite.prepare("SELECT count(*) as count FROM agent_sessions WHERE project_id=?").get(projectId)).toEqual({ count: 2 });
+    const sourceRow = sqlite.prepare("SELECT status FROM agent_sessions WHERE id=?").get(source.data.id) as { status: string };
+    const successorRow = sqlite.prepare("SELECT status FROM agent_sessions WHERE id=?").get(handed.data.session_id) as { status: string };
+    const taskRow = sqlite.prepare("SELECT claimed_session_id,claim_id FROM tasks WHERE id=?").get(task.data.id) as { claimed_session_id: string; claim_id: string };
+    expect(sourceRow.status).toBe("closed");
+    expect(successorRow.status).toBe("active");
+    expect(taskRow.claimed_session_id).toBe(handed.data.session_id);
+    expect(taskRow.claim_id).toBe(handed.data.claim_id);
+    const stale = await api("POST", `/v1/tasks/${task.data.id}/status`, agent.data.token, {
+      status: "IN_PROGRESS", session_id: source.data.id, claim_id: claim.data.task.claim_id
+    });
+    expect(stale.status).toBe(409);
+    const fetched = await api("GET", `/v1/handoffs/${handed.data.handoff_id}`, agent.data.token);
+    expect(fetched.status).toBe(200);
+    expect(fetched.data.packet).toEqual(packet);
+  });
+
 });

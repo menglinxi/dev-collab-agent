@@ -44,6 +44,11 @@ function requireString(value: unknown, field: string, max = 5000): string {
   return value.trim();
 }
 
+async function requireActiveSession(env: Env, actor: Actor, projectId: string, sessionId: string) {
+  return env.DB.prepare("SELECT id FROM agent_sessions WHERE id=? AND organization_id=? AND project_id=? AND agent_id=? AND status='active'")
+    .bind(sessionId, actor.organization_id, projectId, actor.id).first<{ id: string }>();
+}
+
 async function handle(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/health") return json({ ok: true, service: "dev-collab-agent", environment: env.ENVIRONMENT ?? "unknown" });
@@ -86,6 +91,120 @@ async function handle(request: Request, env: Env): Promise<Response> {
   const actor = await authenticate(request, env);
   if (!actor) return json({ error: "UNAUTHORIZED" }, 401);
   const org = actor.organization_id;
+
+  if (request.method === "POST" && url.pathname === "/v1/sessions") {
+    const data = await body(request);
+    const projectId = requireString(data.project_id, "project_id", 80);
+    const member = await env.DB.prepare("SELECT 1 FROM project_agents WHERE project_id=? AND agent_id=?").bind(projectId, actor.id).first();
+    if (!member) return json({ error: "PROJECT_FORBIDDEN" }, 403);
+    const sessionId = id();
+    const label = typeof data.label === "string" ? data.label.slice(0, 160) : "";
+    await env.DB.prepare("INSERT INTO agent_sessions (id,organization_id,project_id,agent_id,label) VALUES (?,?,?,?,?)")
+      .bind(sessionId, org, projectId, actor.id, label).run();
+    await audit(env, org, actor, "session.created", "session", sessionId, { project_id: projectId });
+    return json({ id: sessionId, project_id: projectId, agent_id: actor.id, status: "active" }, 201);
+  }
+
+  if (request.method === "GET" && url.pathname === "/v1/sessions") {
+    const projectId = url.searchParams.get("project_id");
+    if (!projectId) return json({ error: "PROJECT_ID_REQUIRED" }, 400);
+    const rows = await env.DB.prepare("SELECT id,project_id,agent_id,label,status,created_at,last_seen_at,closed_at FROM agent_sessions WHERE organization_id=? AND project_id=? AND agent_id=? ORDER BY created_at DESC")
+      .bind(org, projectId, actor.id).all();
+    return json({ sessions: rows.results });
+  }
+
+  const handoffMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/handoff$/);
+  if (handoffMatch && request.method === "POST") {
+    const fromSessionId = handoffMatch[1];
+    // A Stop hook or host adapter may retry after the server committed but before
+    // the caller received the response. Return the original handoff instead of
+    // attempting a second transfer (UNIQUE(from_session_id)).
+    const existing = await env.DB.prepare("SELECT h.id,h.from_session_id,h.to_session_id,h.task_id,h.packet_json,h.status,h.created_at,t.claim_id,t.lease_expires_at FROM session_handoffs h LEFT JOIN tasks t ON t.id=h.task_id WHERE h.from_session_id=? AND h.organization_id=? AND h.agent_id=?")
+      .bind(fromSessionId, org, actor.id).first<{ id: string; from_session_id: string; to_session_id: string; task_id: string | null; packet_json: string; status: string; created_at: string; claim_id: string | null; lease_expires_at: string | null }>();
+    if (existing) {
+      const successor = await env.DB.prepare("SELECT status FROM agent_sessions WHERE id=? AND organization_id=? AND agent_id=?")
+        .bind(existing.to_session_id, org, actor.id).first<{ status: string }>();
+      return json({
+        handoff_id: existing.id, from_session_id: existing.from_session_id, session_id: existing.to_session_id,
+        status: successor?.status || "unknown", task_id: existing.task_id, claim_id: existing.claim_id,
+        lease_expires_at: existing.lease_expires_at, packet: JSON.parse(existing.packet_json), idempotent_replay: true
+      });
+    }
+    const source = await env.DB.prepare("SELECT id,project_id,label FROM agent_sessions WHERE id=? AND organization_id=? AND agent_id=? AND status='active'")
+      .bind(fromSessionId, org, actor.id).first<{ id: string; project_id: string; label: string }>();
+    if (!source) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 409);
+    const data = await body(request);
+    const packet = data.packet;
+    if (!packet || typeof packet !== "object" || Array.isArray(packet)) return json({ error: "HANDOFF_PACKET_REQUIRED" }, 400);
+    const packetJson = JSON.stringify(packet);
+    if (packetJson.length > 30000) return json({ error: "HANDOFF_PACKET_TOO_LARGE" }, 413);
+    const taskId = typeof data.task_id === "string" ? data.task_id : null;
+    const claimId = typeof data.claim_id === "string" ? data.claim_id : null;
+    if (Boolean(taskId) !== Boolean(claimId)) return json({ error: "TASK_AND_CLAIM_REQUIRED_TOGETHER" }, 400);
+    const handoffId = id();
+    const toSessionId = id();
+    const nextClaimId = taskId ? id() : null;
+    const timestamp = now();
+    const leaseExpires = new Date(Date.now() + 180000).toISOString();
+    if (taskId) {
+      const ownedTask = await env.DB.prepare("SELECT id FROM tasks WHERE id=? AND organization_id=? AND project_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>? AND status IN ('CLAIMED','IN_PROGRESS','BLOCKED')")
+        .bind(taskId, org, source.project_id, actor.id, fromSessionId, claimId, timestamp).first();
+      if (!ownedTask) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
+    }
+    const statements = [
+      env.DB.prepare("INSERT INTO agent_sessions (id,organization_id,project_id,agent_id,label) VALUES (?,?,?,?,?)")
+        .bind(toSessionId, org, source.project_id, actor.id, (source.label || "session").slice(0, 120) + " (handoff)"),
+      env.DB.prepare("INSERT INTO session_handoffs (id,organization_id,project_id,agent_id,from_session_id,to_session_id,task_id,reason,context_used_tokens,context_window_tokens,packet_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(handoffId, org, source.project_id, actor.id, fromSessionId, toSessionId, taskId, typeof data.reason === "string" ? data.reason.slice(0, 80) : "context_threshold",
+          Number.isSafeInteger(data.context_used_tokens) ? data.context_used_tokens : null,
+          Number.isSafeInteger(data.context_window_tokens) ? data.context_window_tokens : null, packetJson),
+      ...(taskId ? [env.DB.prepare("UPDATE tasks SET claimed_session_id=?,claim_id=?,lease_expires_at=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>?")
+        .bind(toSessionId, nextClaimId, leaseExpires, timestamp, taskId, org, actor.id, fromSessionId, claimId, timestamp)] : []),
+      env.DB.prepare("UPDATE agent_sessions SET status='closed',closed_at=?,last_seen_at=? WHERE id=? AND status='active' AND (? IS NULL OR EXISTS (SELECT 1 FROM tasks WHERE id=? AND claimed_session_id=? AND claim_id=?))").bind(timestamp, timestamp, fromSessionId, taskId, taskId, toSessionId, nextClaimId)
+    ];
+    const results = await env.DB.batch(statements);
+    if (taskId && !results[2]?.meta?.changes) {
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM session_handoffs WHERE id=?").bind(handoffId),
+        env.DB.prepare("DELETE FROM agent_sessions WHERE id=?").bind(toSessionId)
+      ]);
+      return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
+    }
+    await audit(env, org, actor, "session.handed_off", "session", fromSessionId, { handoff_id: handoffId, to_session_id: toSessionId, task_id: taskId });
+    return json({ handoff_id: handoffId, from_session_id: fromSessionId, session_id: toSessionId, status: "active",
+      task_id: taskId, claim_id: nextClaimId, lease_expires_at: taskId ? leaseExpires : null, packet });
+  }
+
+  const handoffRead = url.pathname.match(/^\/v1\/handoffs\/([^/]+)$/);
+  if (handoffRead && request.method === "GET") {
+    const row = await env.DB.prepare("SELECT id,project_id,from_session_id,to_session_id,task_id,reason,context_used_tokens,context_window_tokens,packet_json,status,created_at FROM session_handoffs WHERE id=? AND organization_id=? AND agent_id=?")
+      .bind(handoffRead[1], org, actor.id).first<{ id: string; to_session_id: string; packet_json: string; status: string }>();
+    if (!row) return json({ error: "HANDOFF_NOT_FOUND" }, 404);
+    if (row.status === "pending") {
+      await env.DB.prepare("UPDATE session_handoffs SET status='consumed',consumed_at=? WHERE id=? AND status='pending'").bind(now(), row.id).run();
+    }
+    return json({ ...row, packet: JSON.parse(row.packet_json), packet_json: undefined });
+  }
+
+  const sessionAction = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/(resume|heartbeat|close)$/);
+  if (sessionAction && request.method === "POST") {
+    const sessionId = sessionAction[1];
+    const action = sessionAction[2];
+    const session = await env.DB.prepare("SELECT id,status FROM agent_sessions WHERE id=? AND organization_id=? AND agent_id=?")
+      .bind(sessionId, org, actor.id).first<{ id: string; status: string }>();
+    if (!session) return json({ error: "SESSION_NOT_FOUND" }, 404);
+    if (session.status === "closed") return json({ error: "SESSION_CLOSED" }, 409);
+    if (action === "close") {
+      await env.DB.batch([
+        env.DB.prepare("UPDATE agent_sessions SET status='closed',closed_at=?,last_seen_at=? WHERE id=? AND status!='closed'").bind(now(), now(), sessionId),
+        env.DB.prepare("UPDATE tasks SET lease_expires_at=?,updated_at=? WHERE claimed_session_id=? AND status IN ('CLAIMED','IN_PROGRESS','BLOCKED')").bind(now(), now(), sessionId)
+      ]);
+      await audit(env, org, actor, "session.closed", "session", sessionId);
+      return json({ ok: true, id: sessionId, status: "closed" });
+    }
+    await env.DB.prepare("UPDATE agent_sessions SET status='active',last_seen_at=? WHERE id=? AND status!='closed'").bind(now(), sessionId).run();
+    return json({ ok: true, id: sessionId, status: "active", resumed: action === "resume" });
+  }
 
   if (request.method === "GET" && url.pathname === "/v1/projects") {
     const rows = await env.DB.prepare("SELECT p.* FROM projects p JOIN project_agents pa ON pa.project_id=p.id WHERE p.organization_id=? AND pa.agent_id=? ORDER BY p.created_at DESC")
@@ -143,19 +262,23 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (request.method === "GET" && url.pathname === "/v1/tasks") {
     const projectId = url.searchParams.get("project_id");
     if (!projectId) return json({error:"PROJECT_ID_REQUIRED"},400);
-    const rows = await env.DB.prepare("SELECT t.* FROM tasks t JOIN project_agents pa ON pa.project_id=t.project_id WHERE t.organization_id=? AND t.project_id=? AND pa.agent_id=? ORDER BY t.priority ASC,t.created_at ASC")
-      .bind(org, projectId, actor.id).all();
+    const sessionId = url.searchParams.get("session_id");
+    if (!sessionId || !(await requireActiveSession(env, actor, projectId, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 403);
+    const rows = await env.DB.prepare("SELECT t.* FROM tasks t JOIN project_agents pa ON pa.project_id=t.project_id WHERE t.organization_id=? AND t.project_id=? AND pa.agent_id=? AND (t.claimed_session_id IS NULL OR t.claimed_session_id=?) ORDER BY t.priority ASC,t.created_at ASC")
+      .bind(org, projectId, actor.id, sessionId).all();
     return json({ tasks: rows.results });
   }
 
   if (request.method === "POST" && url.pathname === "/v1/tasks/claim") {
     const data = await body(request);
     const projectId = requireString(data.project_id, "project_id", 80);
+    const sessionId = requireString(data.session_id, "session_id", 80);
+    if (!(await requireActiveSession(env, actor, projectId, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 403);
     const leaseSeconds = clampLeaseSeconds(data.lease_seconds);
     const claimId = id();
     const expires = new Date(Date.now() + leaseSeconds * 1000).toISOString();
-    const row = await env.DB.prepare(`UPDATE tasks SET status='CLAIMED', claimed_by_agent_id=?, claim_id=?, lease_expires_at=?, updated_at=?, retry_count=retry_count+1, last_error=NULL WHERE id=(SELECT t.id FROM tasks t JOIN project_agents pa ON pa.project_id=t.project_id WHERE t.organization_id=? AND t.project_id=? AND pa.agent_id=? AND (t.assigned_agent_id IS NULL OR t.assigned_agent_id=?) AND ((t.status='READY' OR t.status IN ('CLAIMED','IN_PROGRESS','BLOCKED')) AND t.retry_count<t.max_attempts AND (t.status='READY' OR t.lease_expires_at < ?) OR (t.status='FAILED' AND t.retry_count<t.max_attempts AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=?))) ORDER BY t.priority ASC,t.created_at ASC LIMIT 1) RETURNING id,task_key,title,description,status,baseline_sha,claim_id,lease_expires_at,retry_count,max_attempts,last_error`)
-      .bind(actor.id, claimId, expires, now(), org, projectId, actor.id, actor.id, now(), now()).first();
+    const row = await env.DB.prepare(`UPDATE tasks SET status='CLAIMED', claimed_by_agent_id=?, claimed_session_id=?, claim_id=?, lease_expires_at=?, updated_at=?, retry_count=retry_count+1, last_error=NULL WHERE id=(SELECT t.id FROM tasks t JOIN project_agents pa ON pa.project_id=t.project_id WHERE t.organization_id=? AND t.project_id=? AND pa.agent_id=? AND (t.assigned_agent_id IS NULL OR t.assigned_agent_id=?) AND ((t.status='READY' OR t.status IN ('CLAIMED','IN_PROGRESS','BLOCKED')) AND t.retry_count<t.max_attempts AND (t.status='READY' OR t.lease_expires_at < ?) OR (t.status='FAILED' AND t.retry_count<t.max_attempts AND (t.next_attempt_at IS NULL OR t.next_attempt_at<=?))) ORDER BY t.priority ASC,t.created_at ASC LIMIT 1) RETURNING id,task_key,title,description,status,baseline_sha,claimed_session_id,claim_id,lease_expires_at,retry_count,max_attempts,last_error`)
+      .bind(actor.id, sessionId, claimId, expires, now(), org, projectId, actor.id, actor.id, now(), now()).first();
     if (!row) return json({ task: null, message: "NO_TASK_AVAILABLE" });
     await audit(env, org, actor, "task.claimed", "task", String((row as {id:string}).id), { claim_id: claimId, lease_expires_at: expires });
     return json({ task: row });
@@ -168,14 +291,15 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const allowed = ["IN_PROGRESS","REVIEW","ACCEPTANCE","DONE","BLOCKED","FAILED","CANCELLED"];
     if (!allowed.includes(status)) return json({error:"INVALID_STATUS"},400);
     const claimId = requireString(data.claim_id, "claim_id", 80);
+    const sessionId = requireString(data.session_id, "session_id", 80);
     const resultSha = typeof data.result_sha === "string" ? data.result_sha : null;
     const nextAttemptAt = status === "FAILED" ? new Date(Date.now() + 15000).toISOString() : null;
     const failureReason = status === "FAILED" && typeof data.error === "string" ? data.error.slice(0, 2000) : null;
     if (status === "DONE") {
       return json({ error: "REVIEWER_APPROVAL_REQUIRED" }, 403);
     }
-    const result = await env.DB.prepare("UPDATE tasks SET status=?,result_sha=COALESCE(?,result_sha),next_attempt_at=CASE WHEN ?='FAILED' THEN ? ELSE next_attempt_at END,last_error=CASE WHEN ?='FAILED' THEN ? ELSE last_error END,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claim_id=? AND lease_expires_at>?")
-      .bind(status,resultSha,status,nextAttemptAt,status,failureReason,now(),taskStatus[1],org,actor.id,claimId,now()).run();
+    const result = await env.DB.prepare("UPDATE tasks SET status=?,result_sha=COALESCE(?,result_sha),next_attempt_at=CASE WHEN ?='FAILED' THEN ? ELSE next_attempt_at END,last_error=CASE WHEN ?='FAILED' THEN ? ELSE last_error END,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>?")
+      .bind(status,resultSha,status,nextAttemptAt,status,failureReason,now(),taskStatus[1],org,actor.id,sessionId,claimId,now()).run();
     if (!result.meta.changes) return json({error:"CLAIM_INVALID_OR_EXPIRED"},409);
     await audit(env,org,actor,"task.status_changed","task",taskStatus[1],{status,result_sha:resultSha});
     return json({ok:true,status});
@@ -201,9 +325,16 @@ async function handle(request: Request, env: Env): Promise<Response> {
       const task = await env.DB.prepare("SELECT 1 FROM tasks WHERE id=? AND project_id=? AND organization_id=?").bind(taskId, projectId, org).first();
       if (!task) return json({ error: "TASK_NOT_IN_PROJECT" }, 400);
     }
+    const sessionId = typeof data.session_id === "string" ? data.session_id : null;
+    if (sessionId && !(await requireActiveSession(env, actor, projectId, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 403);
+    const recipientSessionId = typeof data.recipient_session_id === "string" ? data.recipient_session_id : null;
+    if (recipientSessionId) {
+      const recipientSession = await env.DB.prepare("SELECT id FROM agent_sessions WHERE id=? AND organization_id=? AND project_id=? AND status='active'").bind(recipientSessionId, org, projectId).first();
+      if (!recipientSession) return json({ error: "RECIPIENT_SESSION_NOT_IN_PROJECT" }, 400);
+    }
     const messageId = id();
-    await env.DB.prepare("INSERT INTO messages (id,organization_id,project_id,task_id,sender_agent_id,recipient_agent_id,body) VALUES (?,?,?,?,?,?,?)")
-      .bind(messageId,org,projectId,taskId,actor.id,recipientId,requireString(data.body,"body",20000)).run();
+    await env.DB.prepare("INSERT INTO messages (id,organization_id,project_id,task_id,sender_agent_id,recipient_agent_id,body,sender_session_id,recipient_session_id) VALUES (?,?,?,?,?,?,?,?,?)")
+      .bind(messageId,org,projectId,taskId,actor.id,recipientId,requireString(data.body,"body",20000),sessionId,recipientSessionId).run();
     await audit(env,org,actor,"message.sent","message",messageId);
     return json({id:messageId},201);
   }
@@ -211,8 +342,10 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (request.method === "GET" && url.pathname === "/v1/messages") {
     const projectId = url.searchParams.get("project_id");
     if (!projectId) return json({error:"PROJECT_ID_REQUIRED"},400);
-    const rows = await env.DB.prepare("SELECT m.* FROM messages m JOIN project_agents pa ON pa.project_id=m.project_id WHERE m.organization_id=? AND m.project_id=? AND pa.agent_id=? AND (m.recipient_agent_id IS NULL OR m.recipient_agent_id=?) ORDER BY m.created_at DESC LIMIT 100")
-      .bind(org,projectId,actor.id,actor.id).all();
+    const sessionId = url.searchParams.get("session_id");
+    if (!sessionId || !(await requireActiveSession(env, actor, projectId, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 403);
+    const rows = await env.DB.prepare("SELECT m.* FROM messages m JOIN project_agents pa ON pa.project_id=m.project_id WHERE m.organization_id=? AND m.project_id=? AND pa.agent_id=? AND (m.recipient_agent_id IS NULL OR m.recipient_agent_id=?) AND (m.recipient_session_id IS NULL OR m.recipient_session_id=?) AND (m.sender_session_id IS NULL OR m.sender_session_id=? OR m.recipient_session_id=?) ORDER BY m.created_at DESC LIMIT 100")
+      .bind(org,projectId,actor.id,actor.id,sessionId,sessionId,sessionId).all();
     return json({messages:rows.results});
   }
 
@@ -253,9 +386,10 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (leaseMatch && request.method === "POST") {
     const data = await body(request);
     const claimId = requireString(data.claim_id, "claim_id", 80);
+    const sessionId = requireString(data.session_id, "session_id", 80);
     const leaseSeconds = Math.min(900, Math.max(30, Number(data.lease_seconds) || 180));
     const expires = new Date(Date.now() + leaseSeconds * 1000).toISOString();
-    const result = await env.DB.prepare("UPDATE tasks SET lease_expires_at=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claim_id=? AND lease_expires_at>? AND status IN ('CLAIMED','IN_PROGRESS','BLOCKED')").bind(expires, now(), leaseMatch[1], org, actor.id, claimId, now()).run();
+    const result = await env.DB.prepare("UPDATE tasks SET lease_expires_at=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>? AND status IN ('CLAIMED','IN_PROGRESS','BLOCKED')").bind(expires, now(), leaseMatch[1], org, actor.id, sessionId, claimId, now()).run();
     if (!result.meta.changes) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
     await audit(env, org, actor, "task.lease_renewed", "task", leaseMatch[1], { lease_expires_at: expires });
     return json({ ok: true, lease_expires_at: expires });
@@ -265,6 +399,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (reportMatch && request.method === "POST") {
     const data = await body(request);
     const claimId = requireString(data.claim_id, "claim_id", 80);
+    const sessionId = requireString(data.session_id, "session_id", 80);
     const resultSha = requireString(data.result_sha, "result_sha", 64);
     if (!isGitCommitSha(resultSha)) return json({ error: "INVALID_RESULT_SHA" }, 400);
     const commitUrl = typeof data.commit_url === "string" ? data.commit_url : null;
@@ -272,7 +407,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const testSummary = typeof data.test_summary === "string" ? data.test_summary.slice(0, 4000) : null;
     const evidence = Array.isArray(data.evidence) ? data.evidence.slice(0, 20) : [];
     if (evidence.some((item) => typeof item !== "string" || item.length > 1000)) return json({ error: "INVALID_EVIDENCE" }, 400);
-    const result = await env.DB.prepare("UPDATE tasks SET result_sha=?,commit_url=?,test_summary=?,evidence_json=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claim_id=? AND lease_expires_at>?").bind(resultSha, commitUrl, testSummary, JSON.stringify(evidence), now(), reportMatch[1], org, actor.id, claimId, now()).run();
+    const result = await env.DB.prepare("UPDATE tasks SET result_sha=?,commit_url=?,test_summary=?,evidence_json=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>?").bind(resultSha, commitUrl, testSummary, JSON.stringify(evidence), now(), reportMatch[1], org, actor.id, sessionId, claimId, now()).run();
     if (!result.meta.changes) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
     await audit(env, org, actor, "task.reported", "task", reportMatch[1], { result_sha: resultSha, has_commit_url: Boolean(commitUrl), evidence_count: evidence.length });
     return json({ ok: true, result_sha: resultSha, commit_url: commitUrl, evidence_count: evidence.length });
