@@ -7,6 +7,14 @@ type ApiCall = (method: string, path: string, payload?: Json) => Promise<Respons
 
 function createServer(apiCall: ApiCall): McpServer {
   const server = new McpServer({ name: "DevCollab AI", version: "0.2.0" });
+  const registerTool = (name: string, config: any, handler: any) =>
+    server.registerTool(name, {
+      ...config,
+      _meta: {
+        ...(config._meta ?? {}),
+        securitySchemes: [{ type: "oauth2", scopes: ["devcollab"] }]
+      }
+    }, handler);
 
   async function call(method: string, path: string, payload?: Json) {
     const response = await apiCall(method, path, payload);
@@ -17,32 +25,32 @@ function createServer(apiCall: ApiCall): McpServer {
     };
   }
 
-  server.registerTool("devcollab_create_session", {
+  registerTool("devcollab_create_session", {
     description: "Create a persistent conversation session scoped to one project and the authenticated Agent. Keep the returned session_id for all work in this conversation.",
     inputSchema: { project_id: z.string().min(1).max(80), label: z.string().max(160).optional() }
   }, async (args) => call("POST", "/v1/sessions", args as Json));
 
-  server.registerTool("devcollab_list_sessions", {
+  registerTool("devcollab_list_sessions", {
     description: "List this Agent's sessions in a project so a conversation can recover its existing session.",
     inputSchema: { project_id: z.string().min(1).max(80) }
   }, async ({ project_id }) => call("GET", "/v1/sessions?project_id=" + encodeURIComponent(project_id)));
 
-  server.registerTool("devcollab_resume_session", {
+  registerTool("devcollab_resume_session", {
     description: "Resume an existing non-closed session owned by this Agent.",
     inputSchema: { session_id: z.string().min(1).max(80) }
   }, async ({ session_id }) => call("POST", "/v1/sessions/" + encodeURIComponent(session_id) + "/resume", {}));
 
-  server.registerTool("devcollab_heartbeat_session", {
+  registerTool("devcollab_heartbeat_session", {
     description: "Refresh the active session heartbeat.",
     inputSchema: { session_id: z.string().min(1).max(80) }
   }, async ({ session_id }) => call("POST", "/v1/sessions/" + encodeURIComponent(session_id) + "/heartbeat", {}));
 
-  server.registerTool("devcollab_close_session", {
+  registerTool("devcollab_close_session", {
     description: "Close a session and immediately expire its active task leases.",
     inputSchema: { session_id: z.string().min(1).max(80) }
   }, async ({ session_id }) => call("POST", "/v1/sessions/" + encodeURIComponent(session_id) + "/close", {}));
 
-  server.registerTool("devcollab_handoff_session", {
+  registerTool("devcollab_handoff_session", {
     description: "Atomically close this session and create a successor session with a durable handoff packet. Call before context exhaustion; include task_id and claim_id together when transferring an active task. The host runtime must start a fresh conversation using the returned session_id and packet.",
     inputSchema: {
       session_id: z.string().min(1).max(80),
@@ -65,17 +73,17 @@ function createServer(apiCall: ApiCall): McpServer {
     }
   }, async ({ session_id, ...payload }) => call("POST", "/v1/sessions/" + encodeURIComponent(session_id) + "/handoff", payload as Json));
 
-  server.registerTool("devcollab_get_handoff", {
+  registerTool("devcollab_get_handoff", {
     description: "Fetch a persisted handoff packet by handoff_id when resuming in a successor session.",
     inputSchema: { handoff_id: z.string().min(1).max(80) }
   }, async ({ handoff_id }) => call("GET", "/v1/handoffs/" + encodeURIComponent(handoff_id)));
 
-  server.registerTool("devcollab_list_projects", {
+  registerTool("devcollab_list_projects", {
     description: "List projects accessible to the authenticated DevCollab Agent.",
     inputSchema: {}
   }, async () => call("GET", "/v1/projects"));
 
-  server.registerTool("devcollab_create_project", {
+  registerTool("devcollab_create_project", {
     description: "Create a project in the authenticated organization. The creator becomes project owner.",
     inputSchema: {
       project_key: z.string().min(1).max(24),
@@ -87,17 +95,17 @@ function createServer(apiCall: ApiCall): McpServer {
     }
   }, async (args) => call("POST", "/v1/projects", args as Json));
 
-  server.registerTool("devcollab_get_project", {
+  registerTool("devcollab_get_project", {
     description: "Get project metadata by project ID, if the authenticated Agent is a member.",
     inputSchema: { project_id: z.string().min(1).max(80) }
   }, async ({ project_id }) => call("GET", "/v1/projects/" + encodeURIComponent(project_id)));
 
-  server.registerTool("devcollab_list_tasks", {
+  registerTool("devcollab_list_tasks", {
     description: "List tasks in a project the authenticated Agent can access.",
     inputSchema: { project_id: z.string().min(1).max(80), session_id: z.string().min(1).max(80) }
   }, async ({ project_id, session_id }) => call("GET", "/v1/tasks?project_id=" + encodeURIComponent(project_id) + "&session_id=" + encodeURIComponent(session_id)));
 
-  server.registerTool("devcollab_create_task", {
+  registerTool("devcollab_create_task", {
     description: "Create a task in an accessible project.",
     inputSchema: {
       project_id: z.string().min(1).max(80),
@@ -110,7 +118,7 @@ function createServer(apiCall: ApiCall): McpServer {
     }
   }, async ({ project_id, ...payload }) => call("POST", "/v1/projects/" + encodeURIComponent(project_id) + "/tasks", payload as Json));
 
-  server.registerTool("devcollab_claim_task", {
+  registerTool("devcollab_claim_task", {
     description: "Atomically claim the next available task in a project. Returns a claim_id fencing token and lease expiry.",
     inputSchema: {
       project_id: z.string().min(1).max(80),
@@ -119,7 +127,7 @@ function createServer(apiCall: ApiCall): McpServer {
     }
   }, async (args) => call("POST", "/v1/tasks/claim", args as Json));
 
-  server.registerTool("devcollab_update_task_status", {
+  registerTool("devcollab_update_task_status", {
     description: "Update a task currently claimed by this Agent (e.g. IN_PROGRESS, REVIEW, FAILED). DONE requires separate Reviewer approval via devcollab_approve_task.",
     inputSchema: {
       task_id: z.string().min(1).max(80),
@@ -130,7 +138,7 @@ function createServer(apiCall: ApiCall): McpServer {
     }
   }, async ({ task_id, ...payload }) => call("POST", "/v1/tasks/" + encodeURIComponent(task_id) + "/status", payload as Json));
 
-  server.registerTool("devcollab_renew_task_lease", {
+  registerTool("devcollab_renew_task_lease", {
     description: "Renew the current task claim lease. Requires the active claim_id; leases are limited to 30–900 seconds.",
     inputSchema: {
       task_id: z.string().min(1).max(80),
@@ -140,7 +148,7 @@ function createServer(apiCall: ApiCall): McpServer {
     }
   }, async ({ task_id, ...payload }) => call("POST", "/v1/tasks/" + encodeURIComponent(task_id) + "/lease", payload as Json));
 
-  server.registerTool("devcollab_report_task", {
+  registerTool("devcollab_report_task", {
     description: "Attach execution results to a currently claimed task. Include full Git commit SHA and canonical GitHub commit URL, plus test summary and evidence references when available.",
     inputSchema: {
       task_id: z.string().min(1).max(80),
@@ -153,7 +161,7 @@ function createServer(apiCall: ApiCall): McpServer {
     }
   }, async ({ task_id, ...payload }) => call("POST", "/v1/tasks/" + encodeURIComponent(task_id) + "/report", payload as Json));
 
-  server.registerTool("devcollab_approve_task", {
+  registerTool("devcollab_approve_task", {
     description: "Approve a task in REVIEW or ACCEPTANCE and mark it DONE. Requires owner, maintainer, or reviewer role and cannot self-approve.",
     inputSchema: {
       task_id: z.string().min(1).max(80),
@@ -161,7 +169,7 @@ function createServer(apiCall: ApiCall): McpServer {
     }
   }, async ({ task_id, comment }) => call("POST", "/v1/tasks/" + encodeURIComponent(task_id) + "/approve", comment ? { comment } : {}));
 
-  server.registerTool("devcollab_send_message", {
+  registerTool("devcollab_send_message", {
     description: "Send a message to project collaborators, optionally scoped to a task or recipient Agent.",
     inputSchema: {
       project_id: z.string().min(1).max(80),
@@ -173,12 +181,12 @@ function createServer(apiCall: ApiCall): McpServer {
     }
   }, async (args) => call("POST", "/v1/messages", args as Json));
 
-  server.registerTool("devcollab_list_messages", {
+  registerTool("devcollab_list_messages", {
     description: "List messages visible to the authenticated Agent in a project.",
     inputSchema: { project_id: z.string().min(1).max(80), session_id: z.string().min(1).max(80) }
   }, async ({ project_id, session_id }) => call("GET", "/v1/messages?project_id=" + encodeURIComponent(project_id) + "&session_id=" + encodeURIComponent(session_id)));
 
-  server.registerTool("devcollab_add_project_agent", {
+  registerTool("devcollab_add_project_agent", {
     description: "Add an active Agent to a project. Requires owner or maintainer role in that project.",
     inputSchema: {
       project_id: z.string().min(1).max(80),
@@ -187,7 +195,7 @@ function createServer(apiCall: ApiCall): McpServer {
     }
   }, async ({ project_id, ...payload }) => call("POST", "/v1/projects/" + encodeURIComponent(project_id) + "/agents", payload as Json));
 
-  server.registerTool("devcollab_remove_project_agent", {
+  registerTool("devcollab_remove_project_agent", {
     description: "Remove an Agent from a project. Requires owner or maintainer role; the project owner cannot be removed.",
     inputSchema: {
       project_id: z.string().min(1).max(80),
@@ -195,7 +203,7 @@ function createServer(apiCall: ApiCall): McpServer {
     }
   }, async ({ project_id, agent_id }) => call("DELETE", "/v1/projects/" + encodeURIComponent(project_id) + "/agents/" + encodeURIComponent(agent_id)));
 
-  server.registerTool("devcollab_heartbeat", {
+  registerTool("devcollab_heartbeat", {
     description: "Update the authenticated Agent's online heartbeat.",
     inputSchema: {}
   }, async () => call("POST", "/v1/heartbeat", {}));
