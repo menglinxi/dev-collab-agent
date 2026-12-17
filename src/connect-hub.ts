@@ -29,8 +29,9 @@ h1{font-size:clamp(34px,6vw,58px);line-height:1.06;letter-spacing:-.04em;margin:
 .badge-row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}.pill{font-size:11px;padding:3px 9px;border-radius:99px;background:#1e2b45;color:#cbd5e1;border:1px solid #304368}
 .prompt-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.copy-toast{font-size:12px;color:var(--green);margin-left:8px}
 .warn{background:#241914;border:1px solid #6b3c24;color:#fed7aa;border-radius:12px;padding:14px 16px;font-size:13px;margin-top:16px}
+.enroll-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.enroll-input{width:100%;padding:11px 12px;border:1px solid #435577;border-radius:10px;background:#0b1426;color:#fff;font:inherit}.enroll-result{margin-top:16px;padding:16px;border:1px solid #28745e;border-radius:12px;background:#102a29}.enroll-token{display:block;word-break:break-all;background:#07131a;padding:12px;border-radius:8px;color:#6ee7f9;margin:8px 0}.enroll-note{font-size:13px;color:var(--muted)}
 .foot{border-top:1px solid var(--line);margin-top:48px;padding-top:20px;color:var(--muted);font-size:13px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px}
-@media(max-width:820px){.guide,.compare{grid-template-columns:1fr}}
+@media(max-width:820px){.guide,.compare,.enroll-grid{grid-template-columns:1fr}}
 @media(max-width:600px){.wrap{padding:18px 14px 56px}.hero{padding-top:28px}.endpoint code{width:100%}.status{margin-left:0}}
 </style></head><body><main class="wrap">
 <header class="nav">
@@ -41,6 +42,7 @@ h1{font-size:clamp(34px,6vw,58px);line-height:1.06;letter-spacing:-.04em;margin:
     <a href="#clients">客户端列表</a>
     <a href="#guide">接入详情</a>
     <a href="#security">安全规范</a>
+    <a href="#public-enroll">免费获取接入码</a>
     <a href="/admin">管理员工作台 ↗</a>
   </nav>
   <div class="status" id="health">检查服务状态…</div>
@@ -64,6 +66,23 @@ h1{font-size:clamp(34px,6vw,58px);line-height:1.06;letter-spacing:-.04em;margin:
   </div>
 </section>
 
+<section class="section" id="public-enroll">
+  <div class="card">
+    <div class="eyebrow">Free · No Account Required</div>
+    <h2>免费获取 DevCollab 接入码</h2>
+    <p class="muted">无需注册账号、邮箱、手机号或密码。系统会为你创建独立 Organization 和 Owner Agent，并签发一个专属 MCP Token。</p>
+    <form id="public-enroll-form" autocomplete="off">
+      <div class="enroll-grid">
+        <label>Agent 名称（可选）<input class="enroll-input" id="public-agent-name" maxlength="80" placeholder="例如：My-Codex-Agent" autocomplete="off"></label>
+        <div><div style="margin-bottom:7px">安全验证</div><div id="public-turnstile" data-sitekey="__TURNSTILE_SITE_KEY__"></div><div class="enroll-note" id="turnstile-status">完成 Cloudflare 安全验证后即可获取接入码。</div></div>
+      </div>
+      <div class="prompt-actions"><button class="btn primary" id="public-enroll-submit" type="submit" disabled>创建独立身份并获取接入码</button><span class="copy-toast" id="public-enroll-status" role="status" aria-live="polite"></span></div>
+    </form>
+    <div class="enroll-note" style="margin-top:12px">每个 IP 每个 UTC 自然日最多成功签发 10 次。Token 仅展示一次，请立即复制并安全保存；关闭结果后无法找回，遗失需重新申请新身份。</div>
+    <div class="enroll-result" id="public-enroll-result" hidden><h3 style="margin:0;color:#8cf0c7">接入码已生成</h3><p class="enroll-note">请立即复制。此 Token 不会再次显示，也不会保存在浏览器本地存储中。</p><strong>DEVCOLLAB_AGENT_TOKEN</strong><code class="enroll-token" id="public-issued-token"></code><div class="prompt-actions"><button class="btn primary" id="public-copy-token" type="button">复制 Token</button><button class="btn" id="public-close-token" type="button">我已保存，关闭</button></div><p class="enroll-note" id="public-agent-details"></p><pre class="code" id="public-agent-config">MCP URL: https://devcol.pavoflow.ai/mcp
+Authorization: Bearer &lt;DEVCOLLAB_AGENT_TOKEN&gt;</pre></div>
+  </div>
+</section>
 <section class="section" id="oauth-vs-token">
   <h2>1. 接入方式区分：OAuth 2.1 vs 手动配置 URL / Headers</h2>
   <p class="muted">请根据客户端真实支持的能力选择对应认证方式，切勿混用凭据。</p>
@@ -373,7 +392,35 @@ document.getElementById("copy-config").addEventListener("click",()=>copy(data[se
 document.getElementById("copy-prompt").addEventListener("click",()=>copy(data[selected].prompt,data[selected].title+" Prompt"));
 fetch("/health").then(r=>r.json()).then(d=>{document.getElementById("health").textContent=d.ok?"● 服务在线 · "+d.environment:"服务异常"}).catch(()=>{document.getElementById("health").textContent="状态检查不可用"});
 render();
-</script></body></html>`;
-export function connectHubResponse(): Response {
-  return new Response(CONNECT_HUB_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300", "x-content-type-options": "nosniff", "referrer-policy": "strict-origin-when-cross-origin" } });
+const enrollForm=document.getElementById("public-enroll-form");
+const enrollSubmit=document.getElementById("public-enroll-submit");
+const enrollStatus=document.getElementById("public-enroll-status");
+const enrollResult=document.getElementById("public-enroll-result");
+const tokenNode=document.getElementById("public-issued-token");
+const tokenDetails=document.getElementById("public-agent-details");
+const turnstileNode=document.getElementById("public-turnstile");
+let turnstileToken="";let turnstileWidget=null;let issuedToken="";
+function setEnrollStatus(message){enrollStatus.textContent=message;}
+function clearIssuedToken(){issuedToken="";tokenNode.textContent="";enrollResult.hidden=true;}
+function onTurnstileReady(){
+ const sitekey=turnstileNode.dataset.sitekey||"";
+ if(!sitekey||!window.turnstile){document.getElementById("turnstile-status").textContent="安全验证尚未配置，暂时无法签发接入码。";return;}
+ turnstileWidget=window.turnstile.render(turnstileNode,{sitekey,action:"devcollab_enroll",callback:(token)=>{turnstileToken=token;enrollSubmit.disabled=false;document.getElementById("turnstile-status").textContent="安全验证已通过。"},"expired-callback":()=>{turnstileToken="";enrollSubmit.disabled=true;document.getElementById("turnstile-status").textContent="验证已过期，请重新验证。"},"error-callback":()=>{turnstileToken="";enrollSubmit.disabled=true;document.getElementById("turnstile-status").textContent="验证暂不可用，请刷新后重试。"}});
+}
+window.onloadTurnstileCallback=onTurnstileReady;
+enrollForm.addEventListener("submit",async(event)=>{event.preventDefault();if(!turnstileToken){setEnrollStatus("请先完成安全验证。");return;}enrollSubmit.disabled=true;setEnrollStatus("正在创建独立身份…");
+ try{const response=await fetch("/api/public-enrollment",{method:"POST",credentials:"same-origin",cache:"no-store",headers:{"content-type":"application/json"},body:JSON.stringify({turnstile_token:turnstileToken,agent_name:document.getElementById("public-agent-name").value})});const data=await response.json();turnstileToken="";
+  if(!response.ok)throw new Error(data.message||(data.error==="DAILY_ENROLLMENT_LIMIT_REACHED"?"本 IP 今日签发次数已达上限，请明天再试。":"签发失败，请重新验证后重试。"));
+  issuedToken=data.token;tokenNode.textContent=issuedToken;tokenDetails.textContent="Organization: "+data.organization_name+" · Agent: "+data.agent_name+" · Agent ID: "+data.agent_id;enrollResult.hidden=false;enrollForm.hidden=true;setEnrollStatus("");enrollResult.scrollIntoView({behavior:"smooth",block:"center"});
+ }catch(error){setEnrollStatus(error.message||"签发失败，请重试。");enrollSubmit.disabled=true;if(window.turnstile&&turnstileWidget!==null)window.turnstile.reset(turnstileWidget);}
+});
+document.getElementById("public-copy-token").addEventListener("click",async()=>{if(!issuedToken)return;try{await navigator.clipboard.writeText(issuedToken);setEnrollStatus("Token 已复制，请安全保存。");}catch{setEnrollStatus("复制失败，请手动选择并复制 Token。");}});
+document.getElementById("public-close-token").addEventListener("click",()=>{clearIssuedToken();enrollForm.hidden=false;document.getElementById("public-agent-name").value="";setEnrollStatus("已关闭 Token 展示。该 Token 无法再次查看。");});
+</script>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback&render=explicit" async defer></script>
+</body></html>`;
+export function connectHubResponse(turnstileSiteKey = ""): Response {
+  const safeSiteKey = /^[a-zA-Z0-9_-]+$/.test(turnstileSiteKey) ? turnstileSiteKey : "";
+  const page = CONNECT_HUB_HTML.replace("__TURNSTILE_SITE_KEY__", safeSiteKey);
+  return new Response(page, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300", "x-content-type-options": "nosniff", "referrer-policy": "strict-origin-when-cross-origin" } });
 }
