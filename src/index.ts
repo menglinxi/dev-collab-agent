@@ -348,7 +348,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     // Sender history is visible in its originating session. Direct messages are
     // visible to the addressed Agent; broadcasts are visible to every project member.
     // recipient_session_id narrows delivery to one specific active recipient session.
-    const rows = await env.DB.prepare("SELECT m.* FROM messages m JOIN project_agents pa ON pa.project_id=m.project_id WHERE m.organization_id=? AND m.project_id=? AND pa.agent_id=? AND ((m.sender_agent_id=? AND (m.sender_session_id IS NULL OR m.sender_session_id=?)) OR ((m.recipient_agent_id IS NULL OR m.recipient_agent_id=?) AND (m.recipient_session_id IS NULL OR m.recipient_session_id=?))) ORDER BY m.created_at ASC LIMIT 100")
+    const rows = await env.DB.prepare("SELECT * FROM (SELECT m.* FROM messages m JOIN project_agents pa ON pa.project_id=m.project_id WHERE m.organization_id=? AND m.project_id=? AND pa.agent_id=? AND ((m.sender_agent_id=? AND (m.sender_session_id IS NULL OR m.sender_session_id=?)) OR ((m.recipient_agent_id IS NULL OR m.recipient_agent_id=?) AND (m.recipient_session_id IS NULL OR m.recipient_session_id=?))) ORDER BY m.created_at DESC LIMIT 100) ORDER BY created_at ASC")
       .bind(org,projectId,actor.id,actor.id,sessionId,actor.id,sessionId).all();
     return json({messages:rows.results});
   }
