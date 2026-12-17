@@ -179,7 +179,7 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     });
     expect(replayRes.status).toBe(400);
 
-    // 5. MCP tools/list with OAuth access token -> 30 tools with securitySchemes
+    // 5. MCP tools/list with OAuth access token -> 32 tools with securitySchemes
     const mcpTools = await call("/mcp", {
       method: "POST",
       headers: { authorization: `Bearer ${tokData.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
@@ -188,9 +188,10 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     expect(mcpTools.status).toBe(200);
     const sseLine = (await mcpTools.text()).split("\n").find((l) => l.startsWith("data: "))!;
     const tools = JSON.parse(sseLine.slice(6)).result.tools;
-    expect(tools).toHaveLength(31);
+    expect(tools).toHaveLength(32);
     expect(tools.map((tool: { name: string }) => tool.name)).toContain("devcollab_check_controller_link");
     expect(tools.map((tool: { name: string }) => tool.name)).toContain("devcollab_approve_agent_link");
+    expect(tools.map((tool: { name: string }) => tool.name)).toContain("devcollab_create_agent_enrollment_invite");
     for (const name of [
       "devcollab_create_controller_session",
       "devcollab_controller_create_task",
