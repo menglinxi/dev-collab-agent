@@ -224,6 +224,79 @@ function createServer(apiCall: ApiCall): McpServer {
     }
   }, async (args) => call("POST", "/v1/controller-links/approve", args as Json));
 
+  registerTool("devcollab_create_controller_session", {
+    description: "Create one isolated Controller Session for this ChatGPT conversation. Call once per conversation, retain BOTH returned controller_session_id and controller_session_token in this conversation, and pass both to every controller_* tool. The token is a secret conversation capability shown once; it is not a browser or OpenAI account identifier.",
+    inputSchema: { label: z.string().max(160).optional() }
+  }, async (args) => call("POST", "/v1/controller-sessions", args as Json));
+
+  registerTool("devcollab_controller_create_task", {
+    description: "Create a project task owned by this exact Controller Session. The task stores origin_controller_session_id and workstream_id so executor delivery reports return only to the originating ChatGPT conversation.",
+    inputSchema: {
+      controller_session_id: z.string().min(1).max(80),
+      controller_session_token: z.string().min(20).max(200),
+      project_id: z.string().min(1).max(80),
+      task_key: z.string().min(1).max(32),
+      title: z.string().min(1).max(240),
+      description: z.string().max(20000).optional(),
+      priority: z.number().int().min(1).max(5).optional(),
+      acceptance_criteria: z.array(z.string().max(2000)).max(30).optional(),
+      assigned_agent_id: z.string().min(1).max(80).optional(),
+      workstream_id: z.string().max(120).optional()
+    }
+  }, async (args) => call("POST", "/v1/controller/tasks", args as Json));
+
+  registerTool("devcollab_controller_list_tasks", {
+    description: "List only tasks created by this Controller Session. Use updated_after from the previous response for incremental polling.",
+    inputSchema: {
+      controller_session_id: z.string().min(1).max(80),
+      controller_session_token: z.string().min(20).max(200),
+      project_id: z.string().min(1).max(80),
+      updated_after: z.string().optional()
+    }
+  }, async (args) => call("POST", "/v1/controller/tasks/list", args as Json));
+
+  registerTool("devcollab_controller_send_message", {
+    description: "Send a message from this exact Controller Session to a project Agent. Optional task_id must belong to this Controller Session.",
+    inputSchema: {
+      controller_session_id: z.string().min(1).max(80),
+      controller_session_token: z.string().min(20).max(200),
+      project_id: z.string().min(1).max(80),
+      body: z.string().min(1).max(20000),
+      recipient_agent_id: z.string().min(1).max(80).optional(),
+      task_id: z.string().min(1).max(80).optional()
+    }
+  }, async (args) => call("POST", "/v1/controller/messages", args as Json));
+
+  registerTool("devcollab_controller_list_messages", {
+    description: "Read only messages sent by or addressed to this exact Controller Session, including executor task reports. Pass after from the last message created_at to poll incrementally.",
+    inputSchema: {
+      controller_session_id: z.string().min(1).max(80),
+      controller_session_token: z.string().min(20).max(200),
+      project_id: z.string().min(1).max(80),
+      after: z.string().optional()
+    }
+  }, async (args) => call("POST", "/v1/controller/messages/list", args as Json));
+
+  registerTool("devcollab_close_controller_session", {
+    description: "Close this conversation's Controller Session capability. It can no longer read or write controller-scoped tasks/messages.",
+    inputSchema: {
+      controller_session_id: z.string().min(1).max(80),
+      controller_session_token: z.string().min(20).max(200)
+    }
+  }, async ({ controller_session_id, ...payload }) =>
+    call("POST", "/v1/controller-sessions/" + encodeURIComponent(controller_session_id) + "/close", payload as Json));
+
+  registerTool("devcollab_reply_to_controller", {
+    description: "Reply to the exact Controller Session that originated this task. Requires the current task claim and active executor session; the server derives the destination from tasks.origin_controller_session_id so an executor cannot select another conversation.",
+    inputSchema: {
+      task_id: z.string().min(1).max(80),
+      claim_id: z.string().min(1).max(80),
+      session_id: z.string().min(1).max(80),
+      body: z.string().min(1).max(20000)
+    }
+  }, async ({ task_id, ...payload }) =>
+    call("POST", "/v1/tasks/" + encodeURIComponent(task_id) + "/reply-to-controller", payload as Json));
+
   return server;
 }
 

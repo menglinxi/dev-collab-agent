@@ -143,3 +143,12 @@ The pairing layer associates existing DevCollab Agent identities. It does not id
 - The server does not block existing MCP tools for unpaired Agents in this first phase. This avoids a first-connection deadlock and keeps legacy Agent Token clients compatible.
 
 The same ChatGPT login used from multiple internal browsers is not treated as multiple DevCollab Controllers. The stable unit is the explicitly selected Controller Agent ID, not the browser. If the same Controller Agent is used to authorize ChatGPT from different browsers, external Agent link checks resolve to that same Controller mapping. The server can report that an OAuth grant remains usable; it cannot claim that a particular ChatGPT browser is currently open or online.
+
+## Conversation-scoped Controller Sessions (migration 0009)
+
+A ChatGPT Connector OAuth grant identifies a DevCollab Controller Agent and OAuth family, not an OpenAI account, browser, tab, or conversation. Each ChatGPT conversation must therefore call `devcollab_create_controller_session` once and retain its returned `controller_session_id` plus one-time `controller_session_token` in that conversation. Pass both to every `devcollab_controller_*` tool call. Never share this capability across conversations or with an executor Agent.
+
+The Controller tool set creates tasks with a persisted `origin_controller_session_id` and `workstream_id`, sends Controller Session-scoped messages, and reads only the exact session's tasks/messages. Executors continue using their own Agent Token and `agent_sessions`; after `devcollab_report_task`, the Worker routes the delivery report to the task's originating active Controller Session. Agent inbox queries exclude Controller-only recipient records.
+
+This is explicit capability binding, not automatic browser-tab detection. ChatGPT must poll `devcollab_controller_list_messages`; external events cannot wake a sleeping ChatGPT conversation. ACK/retry/idempotency and Browser Bridge are outside this migration. See [Controller Sessions and exact task return routing](CONTROLLER_SESSIONS.md) for the setup sequence and Codex Staging acceptance matrix. Apply `migrations/0009_controller_sessions.sql` after 0008 before deploying this revision to Staging.
+\nExecutors can reply to the originating conversation with `devcollab_reply_to_controller`; the destination is derived from the claimed task and cannot be selected by the executor.\n

@@ -75,6 +75,48 @@ async function requireActiveSession(env: Env, actor: Actor, projectId: string, s
     .bind(sessionId, actor.organization_id, projectId, actor.id).first<{ id: string }>();
 }
 
+async function requireProjectRole(env: Env, actor: Actor, projectId: string) {
+  return env.DB.prepare("SELECT role FROM project_agents WHERE project_id=? AND agent_id=?")
+    .bind(projectId, actor.id).first<{ role: string }>();
+}
+
+async function requireActiveOwnedSession(env: Env, actor: Actor, sessionId: string) {
+  return env.DB.prepare("SELECT id FROM agent_sessions WHERE id=? AND organization_id=? AND agent_id=? AND status='active'")
+    .bind(sessionId, actor.organization_id, actor.id).first<{ id: string }>();
+}
+
+function randomCapability(prefix: string): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  const encoded = btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(""))
+    .replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+  return prefix + encoded;
+}
+
+async function requireControllerSession(
+  env: Env,
+  actor: Actor,
+  sessionId: string,
+  capability: string,
+) {
+  if (actor.auth_type !== "oauth" || !actor.oauth_family_id || !actor.oauth_client_id) return null;
+  const tokenHash = await sha256(capability);
+  return env.DB.prepare(
+    `SELECT id, organization_id, controller_agent_id, oauth_client_id, oauth_family_id, status
+       FROM controller_sessions
+      WHERE id=? AND organization_id=? AND controller_agent_id=?
+        AND oauth_client_id=? AND oauth_family_id=?
+        AND token_hash=? AND status='active'
+        AND EXISTS (
+          SELECT 1 FROM oauth_refresh_tokens r
+           WHERE r.family_id=controller_sessions.oauth_family_id
+             AND r.agent_id=controller_sessions.controller_agent_id
+             AND r.revoked_at IS NULL AND r.used_at IS NULL AND r.expires_at>?
+        )`
+  ).bind(sessionId, actor.organization_id, actor.id, actor.oauth_client_id, actor.oauth_family_id, tokenHash, now())
+    .first<{ id: string; organization_id: string; controller_agent_id: string; oauth_client_id: string; oauth_family_id: string; status: string }>();
+}
+
 async function handle(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/") return connectHubResponse();
@@ -85,9 +127,10 @@ async function handle(request: Request, env: Env): Promise<Response> {
       await env.DB.prepare("SELECT COUNT(*) AS count FROM oauth_access_tokens").first();
       await env.DB.prepare("SELECT COUNT(*) AS count FROM oauth_refresh_tokens").first();
       await env.DB.prepare("SELECT COUNT(*) AS count FROM agent_controller_links").first();
-      return json({ ok: true, ready: true, checks: { worker: "ok", d1: "ok", oauth_schema: "ok", controller_links: "ok" }, environment: env.ENVIRONMENT ?? "unknown" });
+      await env.DB.prepare("SELECT COUNT(*) AS count FROM controller_sessions").first();
+      return json({ ok: true, ready: true, checks: { worker: "ok", d1: "ok", oauth_schema: "ok", controller_links: "ok", controller_sessions: "ok" }, environment: env.ENVIRONMENT ?? "unknown" });
     } catch {
-      return json({ ok: false, ready: false, checks: { worker: "ok", d1: "error_or_migration_pending", oauth_schema: "error_or_migration_pending", controller_links: "error_or_migration_pending" } }, 503);
+      return json({ ok: false, ready: false, checks: { worker: "ok", d1: "error_or_migration_pending", oauth_schema: "error_or_migration_pending", controller_links: "error_or_migration_pending", controller_sessions: "error_or_migration_pending" } }, 503);
     }
   }
 
@@ -199,6 +242,161 @@ async function handle(request: Request, env: Env): Promise<Response> {
       },
       checked_at: currentNow,
     });
+  }
+
+
+  // Controller Sessions are distinct from executor agent_sessions. Each ChatGPT
+  // conversation stores one high-entropy capability; OAuth alone does not identify
+  // a browser tab or conversation.
+  if (request.method === "POST" && url.pathname === "/v1/controller-sessions") {
+    if (actor.auth_type !== "oauth" || !actor.oauth_client_id || !actor.oauth_family_id) {
+      return json({ error: "OAUTH_CONTROLLER_REQUIRED" }, 403);
+    }
+    const activeGrant = await env.DB.prepare(
+      "SELECT 1 FROM oauth_refresh_tokens WHERE family_id=? AND agent_id=? AND revoked_at IS NULL AND used_at IS NULL AND expires_at>? LIMIT 1"
+    ).bind(actor.oauth_family_id, actor.id, now()).first();
+    if (!activeGrant) return json({ error: "CONTROLLER_OAUTH_GRANT_INACTIVE" }, 403);
+    const data = await body(request);
+    const sessionId = id();
+    const capability = randomCapability("dcs_");
+    await env.DB.prepare(
+      "INSERT INTO controller_sessions (id,organization_id,controller_agent_id,oauth_client_id,oauth_family_id,label,status,token_hash) VALUES (?,?,?,?,?,?,'active',?)"
+    ).bind(sessionId, org, actor.id, actor.oauth_client_id, actor.oauth_family_id,
+      typeof data.label === "string" ? data.label.slice(0, 160) : "", await sha256(capability)).run();
+    await audit(env, org, actor, "controller_session.created", "controller_session", sessionId, {
+      oauth_client_id: actor.oauth_client_id
+    });
+    return json({
+      controller_session_id: sessionId,
+      controller_session_token: capability,
+      status: "active",
+      token_warning: "This capability is shown once. Store it in this ChatGPT conversation and pass it to every Controller Session tool call. Do not share it with other conversations."
+    }, 201);
+  }
+
+  const controllerSessionClose = url.pathname.match(new RegExp("^/v1/controller-sessions/([^/]+)/close$"));
+  if (controllerSessionClose && request.method === "POST") {
+    const data = await body(request);
+    const session = await requireControllerSession(
+      env, actor, controllerSessionClose[1],
+      requireString(data.controller_session_token, "controller_session_token", 200)
+    );
+    if (!session) return json({ error: "CONTROLLER_SESSION_INVALID_OR_INACTIVE" }, 403);
+    const timestamp = now();
+    await env.DB.prepare("UPDATE controller_sessions SET status='closed',closed_at=?,last_seen_at=? WHERE id=? AND status='active'")
+      .bind(timestamp, timestamp, session.id).run();
+    await audit(env, org, actor, "controller_session.closed", "controller_session", session.id);
+    return json({ ok: true, controller_session_id: session.id, status: "closed" });
+  }
+
+  if (request.method === "POST" && url.pathname === "/v1/controller/tasks") {
+    const data = await body(request);
+    const sessionId = requireString(data.controller_session_id, "controller_session_id", 80);
+    const session = await requireControllerSession(env, actor, sessionId,
+      requireString(data.controller_session_token, "controller_session_token", 200));
+    if (!session) return json({ error: "CONTROLLER_SESSION_INVALID_OR_INACTIVE" }, 403);
+    const projectId = requireString(data.project_id, "project_id", 80);
+    const member = await requireProjectRole(env, actor, projectId);
+    if (!member) return json({ error: "PROJECT_FORBIDDEN" }, 403);
+    if (member.role === "reader") return json({ error: "ROLE_FORBIDDEN" }, 403);
+    const project = await env.DB.prepare("SELECT baseline_sha FROM projects WHERE id=? AND organization_id=?")
+      .bind(projectId, org).first<{ baseline_sha: string | null }>();
+    if (!project) return json({ error: "NOT_FOUND" }, 404);
+    const assignedAgentId = data.assigned_agent_id == null ? null : requireString(data.assigned_agent_id, "assigned_agent_id", 80);
+    if (assignedAgentId) {
+      const assignee = await env.DB.prepare(
+        "SELECT a.id FROM agents a JOIN project_agents pa ON pa.agent_id=a.id WHERE a.id=? AND a.organization_id=? AND pa.project_id=? AND a.status!='revoked'"
+      ).bind(assignedAgentId, org, projectId).first();
+      if (!assignee) return json({ error: "ASSIGNEE_NOT_IN_PROJECT" }, 400);
+    }
+    const taskId = id();
+    const taskKey = requireString(data.task_key, "task_key", 32).toUpperCase();
+    const title = requireString(data.title, "title", 240);
+    const workstreamId = typeof data.workstream_id === "string" && data.workstream_id.trim()
+      ? data.workstream_id.trim().slice(0, 120) : id();
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO tasks (id,organization_id,project_id,task_key,title,description,priority,baseline_sha,acceptance_criteria,assigned_agent_id,origin_controller_session_id,workstream_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(taskId, org, projectId, taskKey, title,
+          typeof data.description === "string" ? data.description.slice(0, 20000) : "",
+          Number.isInteger(data.priority) ? data.priority : 3, project.baseline_sha,
+          JSON.stringify(Array.isArray(data.acceptance_criteria) ? data.acceptance_criteria : []),
+          assignedAgentId, session.id, workstreamId),
+      env.DB.prepare("UPDATE controller_sessions SET last_seen_at=? WHERE id=? AND status='active'").bind(now(), session.id),
+      env.DB.prepare("INSERT INTO audit_events (id,organization_id,actor_type,actor_id,action,resource_type,resource_id,metadata_json) VALUES (?,?, 'agent',?,'task.created','task',?,?)")
+        .bind(id(), org, actor.id, taskId, JSON.stringify({ origin_controller_session_id: session.id, workstream_id: workstreamId }))
+    ]);
+    return json({ id: taskId, task_key: taskKey, title, status: "READY",
+      origin_controller_session_id: session.id, workstream_id: workstreamId }, 201);
+  }
+
+  if (request.method === "POST" && url.pathname === "/v1/controller/tasks/list") {
+    const data = await body(request);
+    const session = await requireControllerSession(env, actor,
+      requireString(data.controller_session_id, "controller_session_id", 80),
+      requireString(data.controller_session_token, "controller_session_token", 200));
+    if (!session) return json({ error: "CONTROLLER_SESSION_INVALID_OR_INACTIVE" }, 403);
+    const projectId = requireString(data.project_id, "project_id", 80);
+    const member = await requireProjectRole(env, actor, projectId);
+    if (!member) return json({ error: "PROJECT_FORBIDDEN" }, 403);
+    const after = typeof data.updated_after === "string" ? data.updated_after : "1970-01-01T00:00:00.000Z";
+    const rows = await env.DB.prepare(
+      "SELECT * FROM tasks WHERE organization_id=? AND project_id=? AND origin_controller_session_id=? AND updated_at>? ORDER BY updated_at ASC LIMIT 100"
+    ).bind(org, projectId, session.id, after).all();
+    await env.DB.prepare("UPDATE controller_sessions SET last_seen_at=? WHERE id=?").bind(now(), session.id).run();
+    return json({ tasks: rows.results });
+  }
+
+  if (request.method === "POST" && url.pathname === "/v1/controller/messages") {
+    const data = await body(request);
+    const session = await requireControllerSession(env, actor,
+      requireString(data.controller_session_id, "controller_session_id", 80),
+      requireString(data.controller_session_token, "controller_session_token", 200));
+    if (!session) return json({ error: "CONTROLLER_SESSION_INVALID_OR_INACTIVE" }, 403);
+    const projectId = requireString(data.project_id, "project_id", 80);
+    const member = await requireProjectRole(env, actor, projectId);
+    if (!member) return json({ error: "PROJECT_FORBIDDEN" }, 403);
+    if (member.role === "reader") return json({ error: "ROLE_FORBIDDEN" }, 403);
+    const recipientId = typeof data.recipient_agent_id === "string" ? data.recipient_agent_id : null;
+    if (recipientId) {
+      const recipient = await env.DB.prepare(
+        "SELECT 1 FROM project_agents pa JOIN agents a ON a.id=pa.agent_id WHERE pa.project_id=? AND pa.agent_id=? AND a.organization_id=? AND a.status!='revoked'"
+      ).bind(projectId, recipientId, org).first();
+      if (!recipient) return json({ error: "RECIPIENT_NOT_IN_PROJECT" }, 400);
+    }
+    const taskId = typeof data.task_id === "string" ? data.task_id : null;
+    if (taskId) {
+      const task = await env.DB.prepare(
+        "SELECT id,assigned_agent_id,claimed_by_agent_id FROM tasks WHERE id=? AND organization_id=? AND project_id=? AND origin_controller_session_id=?"
+      ).bind(taskId, org, projectId, session.id).first<{ id: string; assigned_agent_id: string | null; claimed_by_agent_id: string | null }>();
+      if (!task) return json({ error: "TASK_NOT_IN_CONTROLLER_SESSION" }, 404);
+    }
+    const messageId = id();
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO messages (id,organization_id,project_id,task_id,sender_agent_id,recipient_agent_id,body,sender_controller_session_id) VALUES (?,?,?,?,?,?,?,?)")
+        .bind(messageId, org, projectId, taskId, actor.id, recipientId,
+          requireString(data.body, "body", 20000), session.id),
+      env.DB.prepare("UPDATE controller_sessions SET last_seen_at=? WHERE id=? AND status='active'").bind(now(), session.id),
+      env.DB.prepare("INSERT INTO audit_events (id,organization_id,actor_type,actor_id,action,resource_type,resource_id,metadata_json) VALUES (?,?, 'agent',?,'message.sent','message',?,?)")
+        .bind(id(), org, actor.id, messageId, JSON.stringify({ sender_controller_session_id: session.id }))
+    ]);
+    return json({ id: messageId, sender_controller_session_id: session.id }, 201);
+  }
+
+  if (request.method === "POST" && url.pathname === "/v1/controller/messages/list") {
+    const data = await body(request);
+    const session = await requireControllerSession(env, actor,
+      requireString(data.controller_session_id, "controller_session_id", 80),
+      requireString(data.controller_session_token, "controller_session_token", 200));
+    if (!session) return json({ error: "CONTROLLER_SESSION_INVALID_OR_INACTIVE" }, 403);
+    const projectId = requireString(data.project_id, "project_id", 80);
+    const member = await requireProjectRole(env, actor, projectId);
+    if (!member) return json({ error: "PROJECT_FORBIDDEN" }, 403);
+    const after = typeof data.after === "string" ? data.after : "1970-01-01T00:00:00.000Z";
+    const rows = await env.DB.prepare(
+      "SELECT * FROM messages WHERE organization_id=? AND project_id=? AND (sender_controller_session_id=? OR recipient_controller_session_id=?) AND created_at>? ORDER BY created_at ASC LIMIT 100"
+    ).bind(org, projectId, session.id, session.id, after).all();
+    await env.DB.prepare("UPDATE controller_sessions SET last_seen_at=? WHERE id=?").bind(now(), session.id).run();
+    return json({ messages: rows.results, controller_session_id: session.id });
   }
 
   if (request.method === "POST" && url.pathname === "/v1/sessions") {
@@ -346,7 +544,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (taskCollection && request.method === "POST") {
     const projectId = taskCollection[1];
     const member = await env.DB.prepare("SELECT 1 FROM project_agents WHERE project_id=? AND agent_id=?").bind(projectId, actor.id).first();
-    if (!member) return json({ error: "PROJECT_FORBIDDEN" }, 403);
+    const role = await requireProjectRole(env, actor, projectId);
+    if (!role) return json({ error: "PROJECT_FORBIDDEN" }, 403);
+    if (role.role === "reader") return json({ error: "ROLE_FORBIDDEN" }, 403);
     const data = await body(request);
     const taskId = id();
     const taskKey = requireString(data.task_key, "task_key", 32).toUpperCase();
@@ -383,6 +583,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const projectId = requireString(data.project_id, "project_id", 80);
     const sessionId = requireString(data.session_id, "session_id", 80);
     if (!(await requireActiveSession(env, actor, projectId, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 403);
+    const member = await requireProjectRole(env, actor, projectId);
+    if (!member) return json({ error: "PROJECT_FORBIDDEN" }, 403);
+    if (member.role === "reader") return json({ error: "ROLE_FORBIDDEN" }, 403);
     const leaseSeconds = clampLeaseSeconds(data.lease_seconds);
     const claimId = id();
     const expires = new Date(Date.now() + leaseSeconds * 1000).toISOString();
@@ -407,6 +610,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (status === "DONE") {
       return json({ error: "REVIEWER_APPROVAL_REQUIRED" }, 403);
     }
+    if (!(await requireActiveOwnedSession(env, actor, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 409);
     const result = await env.DB.prepare("UPDATE tasks SET status=?,result_sha=COALESCE(?,result_sha),next_attempt_at=CASE WHEN ?='FAILED' THEN ? ELSE next_attempt_at END,last_error=CASE WHEN ?='FAILED' THEN ? ELSE last_error END,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>?")
       .bind(status,resultSha,status,nextAttemptAt,status,failureReason,now(),taskStatus[1],org,actor.id,sessionId,claimId,now()).run();
     if (!result.meta.changes) return json({error:"CLAIM_INVALID_OR_EXPIRED"},409);
@@ -422,8 +626,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (request.method === "POST" && url.pathname === "/v1/messages") {
     const data = await body(request);
     const projectId = requireString(data.project_id,"project_id",80);
-    const member = await env.DB.prepare("SELECT 1 FROM project_agents WHERE project_id=? AND agent_id=?").bind(projectId,actor.id).first();
+    const member = await requireProjectRole(env, actor, projectId);
     if (!member) return json({error:"PROJECT_FORBIDDEN"},403);
+    if (member.role === "reader") return json({ error: "ROLE_FORBIDDEN" }, 403);
     const recipientId = typeof data.recipient_agent_id === "string" ? data.recipient_agent_id : null;
     if (recipientId) {
       const recipient = await env.DB.prepare("SELECT 1 FROM project_agents pa JOIN agents a ON a.id=pa.agent_id WHERE pa.project_id=? AND pa.agent_id=? AND a.organization_id=? AND a.status!='revoked'").bind(projectId, recipientId, org).first();
@@ -457,7 +662,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     // Sender history is visible in its originating session. Direct messages are
     // visible to the addressed Agent; broadcasts are visible to every project member.
     // recipient_session_id narrows delivery to one specific active recipient session.
-    const rows = await env.DB.prepare("SELECT * FROM (SELECT m.* FROM messages m JOIN project_agents pa ON pa.project_id=m.project_id WHERE m.organization_id=? AND m.project_id=? AND pa.agent_id=? AND ((m.sender_agent_id=? AND (m.sender_session_id IS NULL OR m.sender_session_id=?)) OR ((m.recipient_agent_id IS NULL OR m.recipient_agent_id=?) AND (m.recipient_session_id IS NULL OR m.recipient_session_id=?))) ORDER BY m.created_at DESC LIMIT 100) ORDER BY created_at ASC")
+    const rows = await env.DB.prepare("SELECT * FROM (SELECT m.* FROM messages m JOIN project_agents pa ON pa.project_id=m.project_id WHERE m.organization_id=? AND m.project_id=? AND pa.agent_id=? AND ((m.sender_agent_id=? AND m.sender_controller_session_id IS NULL AND (m.sender_session_id IS NULL OR m.sender_session_id=?)) OR ((m.recipient_agent_id IS NULL OR m.recipient_agent_id=?) AND m.recipient_controller_session_id IS NULL AND (m.recipient_session_id IS NULL OR m.recipient_session_id=?))) ORDER BY m.created_at DESC LIMIT 100) ORDER BY created_at ASC")
       .bind(org,projectId,actor.id,actor.id,sessionId,actor.id,sessionId).all();
     return json({messages:rows.results});
   }
@@ -502,6 +707,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const sessionId = requireString(data.session_id, "session_id", 80);
     const leaseSeconds = Math.min(900, Math.max(30, Number(data.lease_seconds) || 180));
     const expires = new Date(Date.now() + leaseSeconds * 1000).toISOString();
+    if (!(await requireActiveOwnedSession(env, actor, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 409);
     const result = await env.DB.prepare("UPDATE tasks SET lease_expires_at=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>? AND status IN ('CLAIMED','IN_PROGRESS','BLOCKED')").bind(expires, now(), leaseMatch[1], org, actor.id, sessionId, claimId, now()).run();
     if (!result.meta.changes) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
     await audit(env, org, actor, "task.lease_renewed", "task", leaseMatch[1], { lease_expires_at: expires });
@@ -520,10 +726,66 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const testSummary = typeof data.test_summary === "string" ? data.test_summary.slice(0, 4000) : null;
     const evidence = Array.isArray(data.evidence) ? data.evidence.slice(0, 20) : [];
     if (evidence.some((item) => typeof item !== "string" || item.length > 1000)) return json({ error: "INVALID_EVIDENCE" }, 400);
-    const result = await env.DB.prepare("UPDATE tasks SET result_sha=?,commit_url=?,test_summary=?,evidence_json=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>?").bind(resultSha, commitUrl, testSummary, JSON.stringify(evidence), now(), reportMatch[1], org, actor.id, sessionId, claimId, now()).run();
-    if (!result.meta.changes) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
-    await audit(env, org, actor, "task.reported", "task", reportMatch[1], { result_sha: resultSha, has_commit_url: Boolean(commitUrl), evidence_count: evidence.length });
-    return json({ ok: true, result_sha: resultSha, commit_url: commitUrl, evidence_count: evidence.length });
+    if (!(await requireActiveOwnedSession(env, actor, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 409);
+    const reportedAt = now();
+    const reportBody = [
+      "Task delivery report",
+      "Task: " + reportMatch[1],
+      "Result SHA: " + resultSha,
+      commitUrl ? "Commit: " + commitUrl : "",
+      testSummary ? "Tests: " + testSummary : "",
+      evidence.length ? "Evidence: " + evidence.join(", ") : ""
+    ].filter(Boolean).join("\n");
+    const results = await env.DB.batch([
+      env.DB.prepare("UPDATE tasks SET result_sha=?,commit_url=?,test_summary=?,evidence_json=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>?")
+        .bind(resultSha, commitUrl, testSummary, JSON.stringify(evidence), reportedAt, reportMatch[1], org, actor.id, sessionId, claimId, reportedAt),
+      env.DB.prepare(
+        "INSERT INTO messages (id,organization_id,project_id,task_id,sender_agent_id,recipient_agent_id,body,recipient_controller_session_id) " +
+        "SELECT ?,t.organization_id,t.project_id,t.id,?,cs.controller_agent_id,?,t.origin_controller_session_id FROM tasks t " +
+        "JOIN controller_sessions cs ON cs.id=t.origin_controller_session_id AND cs.status='active' " +
+        "WHERE t.id=? AND t.organization_id=? AND t.claimed_by_agent_id=? AND t.claimed_session_id=? AND t.claim_id=? AND t.lease_expires_at>? AND t.result_sha=? AND t.updated_at=?"
+      ).bind(id(), actor.id, reportBody, reportMatch[1], org, actor.id, sessionId, claimId, reportedAt, resultSha, reportedAt),
+      env.DB.prepare("INSERT INTO audit_events (id,organization_id,actor_type,actor_id,action,resource_type,resource_id,metadata_json) VALUES (?,?, 'agent',?,'task.reported','task',?,?)")
+        .bind(id(), org, actor.id, reportMatch[1], JSON.stringify({ result_sha: resultSha, has_commit_url: Boolean(commitUrl), evidence_count: evidence.length }))
+    ]);
+    if (!results[0]?.meta?.changes) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
+    const controllerDelivery = Number(results[1]?.meta?.changes ?? 0) > 0;
+    return json({ ok: true, result_sha: resultSha, commit_url: commitUrl, evidence_count: evidence.length,
+      controller_delivery: controllerDelivery ? "queued" : "no_active_controller_session" });
+  }
+
+  const taskReply = url.pathname.match(new RegExp("^/v1/tasks/([^/]+)/reply-to-controller$"));
+  if (taskReply && request.method === "POST") {
+    const data = await body(request);
+    const claimId = requireString(data.claim_id, "claim_id", 80);
+    const sessionId = requireString(data.session_id, "session_id", 80);
+    if (!(await requireActiveOwnedSession(env, actor, sessionId))) {
+      return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 409);
+    }
+    const task = await env.DB.prepare(
+      "SELECT t.id,t.project_id,t.origin_controller_session_id,cs.controller_agent_id,cs.status AS controller_status " +
+      "FROM tasks t LEFT JOIN controller_sessions cs ON cs.id=t.origin_controller_session_id " +
+      "WHERE t.id=? AND t.organization_id=? AND t.claimed_by_agent_id=? AND t.claimed_session_id=? AND t.claim_id=? AND t.lease_expires_at>?"
+    ).bind(taskReply[1], org, actor.id, sessionId, claimId, now()).first<{
+      id: string; project_id: string; origin_controller_session_id: string | null;
+      controller_agent_id: string | null; controller_status: string | null;
+    }>();
+    if (!task) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
+    if (!task.origin_controller_session_id || !task.controller_agent_id) {
+      return json({ error: "TASK_HAS_NO_CONTROLLER_ORIGIN" }, 409);
+    }
+    if (task.controller_status !== "active") {
+      return json({ error: "CONTROLLER_SESSION_CLOSED" }, 409);
+    }
+    const messageId = id();
+    const messageBody = requireString(data.body, "body", 20000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO messages (id,organization_id,project_id,task_id,sender_agent_id,recipient_agent_id,body,recipient_controller_session_id) VALUES (?,?,?,?,?,?,?,?)")
+        .bind(messageId, org, task.project_id, task.id, actor.id, task.controller_agent_id, messageBody, task.origin_controller_session_id),
+      env.DB.prepare("INSERT INTO audit_events (id,organization_id,actor_type,actor_id,action,resource_type,resource_id,metadata_json) VALUES (?,?, 'agent',?,'message.sent','message',?,?)")
+        .bind(id(), org, actor.id, messageId, JSON.stringify({ recipient_controller_session_id: task.origin_controller_session_id, task_id: task.id }))
+    ]);
+    return json({ id: messageId, task_id: task.id, recipient_controller_session_id: task.origin_controller_session_id }, 201);
   }
 
   const approveMatch = url.pathname.match(/^\/v1\/tasks\/([^/]+)\/approve$/);
