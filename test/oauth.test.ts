@@ -43,7 +43,7 @@ function createD1(db: DatabaseSync): D1Database {
 }
 
 describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
-  it("supports OAuth 2.1 discovery, DCR, PKCE code exchange (with or without resource on /token), 22 tools, and legacy Agent token", async () => {
+  it("supports OAuth 2.1 discovery, DCR, PKCE code exchange (with or without resource on /token), 24 tools, and legacy Agent token", async () => {
     const sqlite = new DatabaseSync(":memory:");
     for (const f of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql", "0007_oauth_lifecycle.sql", "0008_agent_controller_links.sql"]) {
       sqlite.exec(readFileSync(resolve("migrations", f), "utf8"));
