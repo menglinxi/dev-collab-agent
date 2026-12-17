@@ -140,7 +140,7 @@ describe("public self-enrollment", () => {
     }), env, {} as ExecutionContext);
     expect(toolsResponse.status).toBe(200);
     const toolsText = await toolsResponse.text();
-    const toolsData = JSON.parse(toolsText.split(/\\r?\\n/).find((line) => line.startsWith("data:"))!.slice(5).trim());
+    const toolsData = JSON.parse(toolsText.split(/\r?\n/).find((line) => line.startsWith("data:"))!.slice(5).trim());
     expect(toolsData.result.tools.some((tool: any) => tool.name === "devcollab_create_project")).toBe(true);
 
     const projectResponse = await worker.fetch(new Request("https://devcol.pavoflow.ai/mcp", {
@@ -152,7 +152,7 @@ describe("public self-enrollment", () => {
     }), env, {} as ExecutionContext);
     expect(projectResponse.status).toBe(200);
     const projectText = await projectResponse.text();
-    const projectData = JSON.parse(projectText.split(/\\r?\\n/).find((line) => line.startsWith("data:"))!.slice(5).trim());
+    const projectData = JSON.parse(projectText.split(/\r?\n/).find((line) => line.startsWith("data:"))!.slice(5).trim());
     const createdProject = JSON.parse(projectData.result.content[0].text);
     expect(createdProject.name).toBe("My Independent Project");
     const projectRow = db.prepare("SELECT organization_id FROM projects WHERE id=?").get(createdProject.id) as any;
