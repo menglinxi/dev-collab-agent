@@ -415,7 +415,7 @@ enrollForm.addEventListener("submit",async(event)=>{event.preventDefault();if(!t
  }catch(error){setEnrollStatus(error.message||"签发失败，请重试。");enrollSubmit.disabled=true;if(window.turnstile&&turnstileWidget!==null)window.turnstile.reset(turnstileWidget);}
 });
 document.getElementById("public-copy-token").addEventListener("click",async()=>{if(!issuedToken)return;try{await navigator.clipboard.writeText(issuedToken);setEnrollStatus("Token 已复制，请安全保存。");}catch{setEnrollStatus("复制失败，请手动选择并复制 Token。");}});
-document.getElementById("public-close-token").addEventListener("click",()=>{clearIssuedToken();enrollForm.hidden=false;document.getElementById("public-agent-name").value="";setEnrollStatus("已关闭 Token 展示。该 Token 无法再次查看。");});
+document.getElementById("public-close-token").addEventListener("click",()=>{clearIssuedToken();enrollForm.hidden=false;document.getElementById("public-agent-name").value="";if(window.turnstile&&turnstileWidget!==null)window.turnstile.reset(turnstileWidget);enrollSubmit.disabled=true;turnstileToken="";setEnrollStatus("已关闭 Token 展示。该 Token 无法再次查看。");});
 </script>
 <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback&render=explicit" async defer></script>
 </body></html>`;
