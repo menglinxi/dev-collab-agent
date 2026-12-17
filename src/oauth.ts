@@ -14,9 +14,10 @@ const allowedRedirect = (u:string) => { try { const x=new URL(u); return x.proto
 export async function handleOAuth(request:Request, env:Env):Promise<Response|null> {
  const url=new URL(request.url), origin=base(request), path=url.pathname;
  if(request.method==="GET" && path==="/.well-known/oauth-protected-resource") return json({resource:origin+"/mcp",authorization_servers:[origin],scopes_supported:["devcollab"],bearer_methods_supported:["header"]});
- if(request.method==="GET" && path==="/.well-known/oauth-authorization-server") return json({issuer:origin,authorization_endpoint:origin+"/authorize",token_endpoint:origin+"/token",registration_endpoint:origin+"/register",response_types_supported:["code"],grant_types_supported:["authorization_code"],code_challenge_methods_supported:["S256"],token_endpoint_auth_methods_supported:["none"],scopes_supported:["devcollab"]});
+ if(request.method==="GET" && path==="/.well-known/oauth-authorization-server") return json({issuer:origin,authorization_endpoint:origin+"/authorize",token_endpoint:origin+"/token",registration_endpoint:origin+"/register",response_types_supported:["code"],grant_types_supported:["authorization_code","refresh_token"],code_challenge_methods_supported:["S256"],token_endpoint_auth_methods_supported:["none"],scopes_supported:["devcollab","offline_access"],client_id_metadata_document_supported:true,revocation_endpoint:origin+"/revoke"});
  if(request.method==="POST" && path==="/register") {
   const data=await request.json().catch(()=>({})) as {client_name?:string;redirect_uris?:string[];token_endpoint_auth_method?:string};
+  if(data.token_endpoint_auth_method && data.token_endpoint_auth_method!=="none") return json({error:"invalid_client_metadata"},400);
   const redirects=Array.isArray(data.redirect_uris)?data.redirect_uris.filter(x=>typeof x==="string"&&allowedRedirect(x)):[];
   if(!redirects.length || redirects.length!==data.redirect_uris?.length) return json({error:"invalid_client_metadata"},400);
   const clientId="dca_client_"+random(18);
@@ -55,6 +56,17 @@ export async function handleOAuth(request:Request, env:Env):Promise<Response|nul
    getParam = (k) => String(f.get(k) || "");
   }
   const grant = getParam("grant_type");
+  if(grant==="refresh_token") {
+   const refresh=getParam("refresh_token"),clientId=getParam("client_id"),resourceParam=getParam("resource");
+   const row=await env.DB.prepare("SELECT family_id,agent_id,resource,scope,expires_at,used_at,revoked_at FROM oauth_refresh_tokens WHERE token_hash=? AND client_id=?").bind(await hash(refresh),clientId).first<{family_id:string;agent_id:string;resource:string;scope:string;expires_at:string;used_at:string|null;revoked_at:string|null}>();
+   if(!row || row.revoked_at || row.expires_at<=new Date().toISOString() || (resourceParam && resourceParam!==row.resource)) return json({error:"invalid_grant"},400);
+   if(row.used_at) { await env.DB.prepare("UPDATE oauth_refresh_tokens SET revoked_at=? WHERE family_id=? AND revoked_at IS NULL").bind(new Date().toISOString(),row.family_id).run(); return json({error:"invalid_grant",error_description:"Refresh token reuse detected; reauthorization required."},400); }
+   const next=random(48),nextHash=await hash(next),access=random(40),accessExpiry=new Date(Date.now()+3600000).toISOString(),refreshExpiry=new Date(Date.now()+30*86400000).toISOString(),stamp=new Date().toISOString();
+   const consumed=await env.DB.prepare("UPDATE oauth_refresh_tokens SET used_at=?,replaced_by_hash=? WHERE token_hash=? AND used_at IS NULL AND revoked_at IS NULL").bind(stamp,nextHash,await hash(refresh)).run();
+   if(!consumed.meta.changes) return json({error:"invalid_grant"},400);
+   await env.DB.batch([env.DB.prepare("INSERT INTO oauth_refresh_tokens(token_hash,family_id,client_id,agent_id,resource,scope,expires_at) VALUES(?,?,?,?,?,?,?)").bind(nextHash,row.family_id,clientId,row.agent_id,row.resource,row.scope,refreshExpiry),env.DB.prepare("INSERT INTO oauth_access_tokens(token_hash,client_id,agent_id,resource,scope,expires_at) VALUES(?,?,?,?,?,?)").bind(await hash(access),clientId,row.agent_id,row.resource,row.scope,accessExpiry)]);
+   return json({access_token:access,token_type:"Bearer",expires_in:3600,refresh_token:next,refresh_token_expires_in:2592000,scope:row.scope});
+  }
   if(grant!=="authorization_code") return json({error:"unsupported_grant_type"},400);
   const code=getParam("code"),clientId=getParam("client_id"),redirect=getParam("redirect_uri"),verifier=getParam("code_verifier"),explicitResource=getParam("resource");
   if(!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) return json({error:"invalid_grant"},400);
@@ -64,9 +76,9 @@ export async function handleOAuth(request:Request, env:Env):Promise<Response|nul
   if(!row||row.used_at||row.expires_at<=new Date().toISOString()||row.redirect_uri!==redirect||row.code_challenge!==challenge||row.resource!==resource||resource!==origin+"/mcp") return json({error:"invalid_grant"},400);
   const consumed=await env.DB.prepare("UPDATE oauth_authorization_codes SET used_at=? WHERE code_hash=? AND used_at IS NULL").bind(new Date().toISOString(),await hash(code)).run();
   if(!consumed.meta.changes) return json({error:"invalid_grant"},400);
-  const access=random(40),expiresAt=new Date(Date.now()+3600000).toISOString();
-  await env.DB.prepare("INSERT INTO oauth_access_tokens(token_hash,client_id,agent_id,resource,scope,expires_at) VALUES(?,?,?,?,?,?)").bind(await hash(access),clientId,row.agent_id,resource,"devcollab",expiresAt).run();
-  return json({access_token:access,token_type:"Bearer",expires_in:3600,scope:"devcollab"});
+  const access=random(40),refresh=random(48),family=random(24),expiresAt=new Date(Date.now()+3600000).toISOString(),refreshExpires=new Date(Date.now()+30*86400000).toISOString();
+  await env.DB.batch([env.DB.prepare("INSERT INTO oauth_access_tokens(token_hash,client_id,agent_id,resource,scope,expires_at) VALUES(?,?,?,?,?,?)").bind(await hash(access),clientId,row.agent_id,resource,"devcollab",expiresAt),env.DB.prepare("INSERT INTO oauth_refresh_tokens(token_hash,family_id,client_id,agent_id,resource,scope,expires_at) VALUES(?,?,?,?,?,?,?)").bind(await hash(refresh),family,clientId,row.agent_id,resource,"devcollab",refreshExpires)]);
+  return json({access_token:access,token_type:"Bearer",expires_in:3600,refresh_token:refresh,refresh_token_expires_in:2592000,scope:"devcollab"});
  }
  return null;
 }
