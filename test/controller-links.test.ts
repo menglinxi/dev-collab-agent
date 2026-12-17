@@ -91,6 +91,9 @@ describe("ChatGPT Controller ↔ external Agent pairing", () => {
     const externalB = await call("/v1/agents", "bootstrap-test-secret", {
       organization_id: org.data.id, name: "Antigravity", kind: "external",
     });
+    const externalC = await call("/v1/agents", "bootstrap-test-secret", {
+      organization_id: org.data.id, name: "Expired Code Agent", kind: "external",
+    });
     const otherOrg = await call("/v1/organizations", "bootstrap-test-secret", {
       name: "Other Org", slug: "other-org",
     });
@@ -100,6 +103,7 @@ describe("ChatGPT Controller ↔ external Agent pairing", () => {
     expect(controller.status).toBe(201);
     expect(externalA.status).toBe(201);
     expect(externalB.status).toBe(201);
+    expect(externalC.status).toBe(201);
     expect(otherController.status).toBe(201);
 
     sqlite.prepare("INSERT INTO oauth_clients (client_id,client_name,redirect_uris_json) VALUES (?,?,?)")
@@ -176,6 +180,22 @@ describe("ChatGPT Controller ↔ external Agent pairing", () => {
     expect(approvedB.status).toBe(201);
     expect(approvedB.data.external_agent_id).toBe(externalB.data.id);
 
+    // Expired codes cannot be approved; the external Agent may request a fresh code.
+    const expiredCheck = await call("/v1/controller-links/check", externalC.data.token);
+    sqlite.prepare("UPDATE agent_controller_links SET pairing_code_expires_at = ? WHERE external_agent_id = ?")
+      .run("2020-01-01T00:00:00.000Z", externalC.data.id);
+    const expiredApproval = await call("/v1/controller-links/approve", controllerGrant.accessToken, {
+      pairing_code: expiredCheck.data.pairing_code,
+    });
+    expect(expiredApproval.status).toBe(409);
+
+    // An Agent cannot link itself as its own Controller.
+    const selfCheck = await call("/v1/controller-links/check", controller.data.token);
+    const selfApproval = await call("/v1/controller-links/approve", controllerGrant.accessToken, {
+      pairing_code: selfCheck.data.pairing_code,
+    });
+    expect(selfApproval.status).toBe(409);
+
     // Pairing does not create project memberships or roles.
     const projectMemberships = sqlite.prepare("SELECT COUNT(*) AS count FROM project_agents")
       .get() as { count: number };
@@ -194,5 +214,11 @@ describe("ChatGPT Controller ↔ external Agent pairing", () => {
     expect(reconnected.status).toBe(200);
     expect(reconnected.data.status).toBe("connected");
     expect(reconnected.data.pairing_code).toBeUndefined();
+
+    const revokedController = await call("/v1/agents/" + encodeURIComponent(controller.data.id) + "/revoke", "bootstrap-test-secret");
+    expect(revokedController.status).toBe(200);
+    const controllerRevoked = await call("/v1/controller-links/check", externalA.data.token);
+    expect(controllerRevoked.status).toBe(200);
+    expect(controllerRevoked.data.status).toBe("controller_revoked");
   });
 });
