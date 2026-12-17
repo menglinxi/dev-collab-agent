@@ -156,7 +156,7 @@ describe("public self-enrollment", () => {
       } }),
     }), env, {} as ExecutionContext);
     const projectsText = await projectsResponse.text();
-    const projectsData = JSON.parse(projectsText.split(/\\r?\\n/).find((line) => line.startsWith("data:"))!.slice(5).trim());
+    const projectsData = JSON.parse(projectsText.split(/\r?\n/).find((line) => line.startsWith("data:"))!.slice(5).trim());
     expect(JSON.parse(projectsData.result.content[0].text).projects).toEqual([]);
 
     const projectResponse = await worker.fetch(new Request("https://devcol.pavoflow.ai/mcp", {
