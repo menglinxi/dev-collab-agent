@@ -126,6 +126,34 @@ describe("P006 V1.0 API integration tests", () => {
     expect(secondGptSession.status).toBe(201);
     expect(secondGptSession.data.id).not.toBe(sessionByToken.get(gpt.data.token));
 
+    // Reader is a read-only project role: it cannot create tasks, claim work, or send messages.
+    const readerTask = await api("POST", `/v1/projects/${projectId}/tasks`, reader.data.token, {
+      task_key: "T-READER",
+      title: "Reader must not create tasks",
+    });
+    expect(readerTask.status).toBe(403);
+    expect(readerTask.data.error).toBe("ROLE_FORBIDDEN");
+
+    const claimableForReader = await api("POST", `/v1/projects/${projectId}/tasks`, gpt.data.token, {
+      task_key: "T-READER-CLAIM",
+      title: "Reader must not claim tasks",
+    });
+    expect(claimableForReader.status).toBe(201);
+    const readerClaim = await api("POST", "/v1/tasks/claim", reader.data.token, {
+      project_id: projectId,
+      session_id: sessionByToken.get(reader.data.token),
+    });
+    expect(readerClaim.status).toBe(403);
+    expect(readerClaim.data.error).toBe("ROLE_FORBIDDEN");
+
+    const readerMessage = await api("POST", "/v1/messages", reader.data.token, {
+      project_id: projectId,
+      session_id: sessionByToken.get(reader.data.token),
+      body: "Reader must not send messages",
+    });
+    expect(readerMessage.status).toBe(403);
+    expect(readerMessage.data.error).toBe("ROLE_FORBIDDEN");
+
     // 1. Concurrent claim: 2 agents race for 1 READY task
     const t1 = await api("POST", `/v1/projects/${projectId}/tasks`, gpt.data.token, {
       task_key: "T-001",
