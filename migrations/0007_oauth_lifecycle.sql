@@ -50,3 +50,6 @@ CREATE TABLE oauth_refresh_tokens (
 CREATE INDEX idx_oauth_refresh_family ON oauth_refresh_tokens(family_id, revoked_at);
 CREATE INDEX idx_oauth_refresh_agent ON oauth_refresh_tokens(agent_id, expires_at);
 CREATE INDEX idx_oauth_access_client_agent ON oauth_access_tokens(client_id, agent_id, expires_at);
+
+ALTER TABLE oauth_access_tokens ADD COLUMN family_id TEXT;
+CREATE INDEX idx_oauth_access_family ON oauth_access_tokens(family_id, revoked_at);
