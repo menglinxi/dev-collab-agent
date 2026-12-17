@@ -85,6 +85,7 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     const readiness = await call("/health/ready");
     expect(readiness.status).toBe(200);
     expect((await readiness.json() as any).ready).toBe(true);
+    expect((await call("/health/ready").then((response) => response.json()) as any).checks.controller_links).toBe("ok");
 
     // 2. DCR: reject non-chatgpt redirect, accept chatgpt.com
     const badDcr = await call("/register", {
