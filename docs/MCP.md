@@ -127,6 +127,18 @@ The ChatGPT OAuth integration supports both Dynamic Client Registration (DCR) an
 ### Staging migration
 Apply `migrations/0007_oauth_lifecycle.sql` to Staging D1 before deploying this revision. This migration adds refresh-token family storage and the access-token family index. Do not apply it to Production without separate approval.
 
+## Generic one-time Agent enrollment (`/enroll`)
+
+All external MCP clients (Codex, Antigravity, Claude Code, Cursor, etc.) share the exact same generic Agent identity and standard `dca_` Bearer token format—there are no client-specific token types.
+
+1. An authorized Controller (project `owner`/`maintainer` or org `admin`) calls `devcollab_create_enrollment_invite` (or `POST /v1/enrollment-invites`) to issue a short-lived, single-use `dcenv_` invite bound to an organization, optional project, and project role (default `contributor`).
+2. The user opens the one-time HTTPS URL `https://devcol.pavoflow.ai/enroll#invite=<CODE>` (or pastes the code at `/enroll`), optionally sets an Agent display name, and redeems it once.
+3. The server creates a generic `external` Agent, grants the invited project role, and displays the `dca_` Agent Token **once** on a `Cache-Control: no-store` / `Referrer-Policy: no-referrer` page.
+4. Store that `dca_` token in a secure local environment variable (never commit it to git, and never paste `BOOTSTRAP_ADMIN_TOKEN` or a ChatGPT OAuth token as an Agent Token):
+   - Remote Streamable HTTP URL: `https://devcol.pavoflow.ai/mcp`
+   - Codex (`~/.codex/config.toml`): set `bearer_token_env_var = "DEVCOLLAB_AGENT_TOKEN"` and export `DEVCOLLAB_AGENT_TOKEN=<your dca_ token>` in your shell.
+5. After connecting to MCP, call `devcollab_check_controller_link` to obtain a one-time pairing code and have your ChatGPT Controller approve it with `devcollab_approve_agent_link`.
+
 
 ## ChatGPT Controller ↔ external Agent pairing
 
