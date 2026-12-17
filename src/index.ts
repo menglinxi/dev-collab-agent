@@ -4,11 +4,15 @@ import { handleAdminDashboard } from "./admin-dashboard";
 import { authenticateOAuthToken, handleOAuth } from "./oauth";
 import { handleControllerLinkRequest } from "./controller-links";
 import { handleEnrollmentInviteRequest, handlePublicEnrollmentRequest } from "./enrollment";
+import { handlePublicSelfEnrollmentRequest } from "./public-enrollment";
 import { canManageProject, clampLeaseSeconds, isGitCommitSha, isGitHubCommitUrl } from "./domain";
 export interface Env {
   DB: D1Database;
   BOOTSTRAP_ADMIN_TOKEN: string;
   ENVIRONMENT: string;
+  TURNSTILE_SITE_KEY?: string;
+  TURNSTILE_SECRET_KEY?: string;
+  IP_HASH_SECRET?: string;
 }
 
 export type Actor = {
@@ -120,7 +124,7 @@ async function requireControllerSession(
 
 async function handle(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
-  if (request.method === "GET" && url.pathname === "/") return connectHubResponse();
+  if (request.method === "GET" && url.pathname === "/") return connectHubResponse(env.TURNSTILE_SITE_KEY ?? "");
   if (request.method === "GET" && url.pathname === "/health") return json({ ok: true, service: "dev-collab-agent", environment: env.ENVIRONMENT ?? "unknown" });
   if (request.method === "GET" && url.pathname === "/health/ready") {
     try {
@@ -135,6 +139,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
       return json({ ok: false, ready: false, checks: { worker: "ok", d1: "error_or_migration_pending", oauth_schema: "error_or_migration_pending", controller_links: "error_or_migration_pending", controller_sessions: "error_or_migration_pending", enrollment_invites: "error_or_migration_pending" } }, 503);
     }
   }
+
+  const selfEnrollmentResponse = await handlePublicSelfEnrollmentRequest(request, env);
+  if (selfEnrollmentResponse) return selfEnrollmentResponse;
 
   const publicEnrollmentResponse = await handlePublicEnrollmentRequest(request, env);
   if (publicEnrollmentResponse) return publicEnrollmentResponse;

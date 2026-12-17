@@ -1,6 +1,6 @@
 # DevCollab Connect Hub
 
-The public homepage at `/` provides executable multi-client onboarding guidance for MCP-capable agents.
+The public homepage at `/` provides executable multi-client onboarding guidance for MCP-capable agents and an anonymous self-service Agent enrollment section. The self-service entry is hosted on the DevCollab Connect Hub (`devcol.pavoflow.ai`), not on the Pavoflow marketing site. See [Public Self-Service Enrollment](./PUBLIC_SELF_ENROLLMENT.md) for security, configuration, and Staging acceptance details.
 
 ## Shared Production endpoint
 
