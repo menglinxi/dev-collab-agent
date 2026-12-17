@@ -154,8 +154,11 @@ describe("public self-enrollment", () => {
     const projectText = await projectResponse.text();
     const projectData = JSON.parse(projectText.split(/\\r?\\n/).find((line) => line.startsWith("data:"))!.slice(5).trim());
     const createdProject = JSON.parse(projectData.result.content[0].text);
-    expect(createdProject.organization_id).toBe(data.organization_id);
     expect(createdProject.name).toBe("My Independent Project");
+    const projectRow = db.prepare("SELECT organization_id FROM projects WHERE id=?").get(createdProject.id) as any;
+    const projectOwner = db.prepare("SELECT role FROM project_agents WHERE project_id=? AND agent_id=?").get(createdProject.id, data.agent_id) as any;
+    expect(projectRow.organization_id).toBe(data.organization_id);
+    expect(projectOwner.role).toBe("owner");
   });
 
   it("fails closed for missing, invalid, replayed, wrong-action and wrong-hostname Turnstile results", async () => {
