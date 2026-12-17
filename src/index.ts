@@ -1,4 +1,5 @@
 import { createAgentMcpHandler } from "./mcp";
+import { authenticateOAuthToken, handleOAuth } from "./oauth";
 import { canManageProject, clampLeaseSeconds, isGitCommitSha, isGitHubCommitUrl } from "./domain";
 export interface Env {
   DB: D1Database;
@@ -33,7 +34,11 @@ async function authenticate(request: Request, env: Env): Promise<Actor | null> {
   const value = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
   if (!value) return null;
   const hash = await sha256(value);
-  const row = await env.DB.prepare("SELECT id, organization_id, name FROM agents WHERE token_hash = ? AND status != 'revoked'").bind(hash).first<Actor>();
+  let row = await env.DB.prepare("SELECT id, organization_id, name FROM agents WHERE token_hash = ? AND status != 'revoked'").bind(hash).first<Actor>();
+  if (!row) {
+    const oauth = await authenticateOAuthToken(value, env, new URL(request.url).origin + "/mcp");
+    if (oauth) row = await env.DB.prepare("SELECT id, organization_id, name FROM agents WHERE id=? AND status!='revoked'").bind(oauth.id).first<Actor>();
+  }
   if (!row) return null;
   await env.DB.prepare("UPDATE agents SET status='online', last_seen_at=? WHERE id=?").bind(now(), row.id).run();
   return row;
@@ -441,9 +446,15 @@ async function handle(request: Request, env: Env): Promise<Response> {
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
+      const oauthResponse = await handleOAuth(request, env);
+      if (oauthResponse) return oauthResponse;
       if (new URL(request.url).pathname === "/mcp") {
         const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
-        if (!token || !(await authenticate(request, env))) return json({ error: "UNAUTHORIZED" }, 401);
+        if (!token || !(await authenticate(request, env))) return new Response(JSON.stringify({ error: "UNAUTHORIZED" }), {
+          status: 401,
+          headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store",
+            "www-authenticate": 'Bearer resource_metadata="' + new URL(request.url).origin + '/.well-known/oauth-protected-resource", scope="devcollab"' }
+        });
         const mcpHandler = createAgentMcpHandler(async (method, path, payload) => {
           const headers = new Headers({ authorization: "Bearer " + token });
           if (payload) headers.set("content-type", "application/json");
