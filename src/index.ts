@@ -3,6 +3,7 @@ import { createAgentMcpHandler } from "./mcp";
 import { handleAdminDashboard } from "./admin-dashboard";
 import { authenticateOAuthToken, handleOAuth } from "./oauth";
 import { handleControllerLinkRequest } from "./controller-links";
+import { handleAgentEnrollmentInviteRequest, handlePublicAgentEnrollmentRequest } from "./agent-enrollment";
 import { canManageProject, clampLeaseSeconds, isGitCommitSha, isGitHubCommitUrl } from "./domain";
 export interface Env {
   DB: D1Database;
@@ -119,6 +120,8 @@ async function requireControllerSession(
 
 async function handle(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
+  const publicEnrollmentResponse = await handlePublicAgentEnrollmentRequest(request, env);
+  if (publicEnrollmentResponse) return publicEnrollmentResponse;
   if (request.method === "GET" && url.pathname === "/") return connectHubResponse();
   if (request.method === "GET" && url.pathname === "/health") return json({ ok: true, service: "dev-collab-agent", environment: env.ENVIRONMENT ?? "unknown" });
   if (request.method === "GET" && url.pathname === "/health/ready") {
@@ -171,6 +174,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
 
   const actor = await authenticate(request, env);
   if (!actor) return json({ error: "UNAUTHORIZED" }, 401);
+  const enrollmentInviteResponse = await handleAgentEnrollmentInviteRequest(request, env, actor);
+  if (enrollmentInviteResponse) return enrollmentInviteResponse;
   const controllerLinkResponse = await handleControllerLinkRequest(request, env, actor);
   if (controllerLinkResponse) return controllerLinkResponse;
   const org = actor.organization_id;
