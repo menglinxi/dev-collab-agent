@@ -34,9 +34,10 @@ export async function handleOAuth(request:Request, env:Env):Promise<Response|nul
     const response=await fetch(metaUrl.toString(),{redirect:"manual",headers:{accept:"application/json"}});
     if(!response.ok || response.status>=300) return json({error:"invalid_client"},400);
     const raw=await response.text(); if(raw.length>16384) return json({error:"invalid_client_metadata"},400);
-    const meta=JSON.parse(raw) as {client_name?:string;redirect_uris?:string[];token_endpoint_auth_method?:string};
+    const meta=JSON.parse(raw) as {client_name?:string;redirect_uris?:string[];token_endpoint_auth_method?:string;token_endpoint_auth_methods_supported?:string[]};
     const uris=Array.isArray(meta.redirect_uris)?meta.redirect_uris.filter(x=>typeof x==="string"&&allowedRedirect(x)):[];
-    if(!uris.length || uris.length!==meta.redirect_uris?.length || (meta.token_endpoint_auth_method && meta.token_endpoint_auth_method!=="none")) return json({error:"invalid_client_metadata"},400);
+    const supportsNone = meta.token_endpoint_auth_method === "none" || !meta.token_endpoint_auth_method || (Array.isArray(meta.token_endpoint_auth_methods_supported) && meta.token_endpoint_auth_methods_supported.includes("none"));
+    if(!uris.length || uris.length!==meta.redirect_uris?.length || !supportsNone) return json({error:"invalid_client_metadata"},400);
     const name=typeof meta.client_name==="string"?meta.client_name.slice(0,120):"ChatGPT CIMD client";
     await env.DB.prepare("INSERT OR IGNORE INTO oauth_clients(client_id,client_name,redirect_uris_json) VALUES(?,?,?)").bind(clientId,name,JSON.stringify(uris)).run();
     client={client_name:name,redirect_uris_json:JSON.stringify(uris)};
