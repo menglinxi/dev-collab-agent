@@ -159,7 +159,7 @@ export async function handlePublicSelfEnrollmentRequest(request: Request, env: E
        ON CONFLICT(ip_hash, quota_day) DO UPDATE
          SET successful_count = successful_count + 1, last_request_id = excluded.last_request_id
        WHERE successful_count < 10
-       RETURNING successful_count`,
+`,
     ).bind(ipHash, quotaDay, requestId),
     env.DB.prepare(
       `INSERT INTO organizations (id, name, slug)
