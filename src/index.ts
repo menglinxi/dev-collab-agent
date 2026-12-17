@@ -74,6 +74,16 @@ async function requireActiveSession(env: Env, actor: Actor, projectId: string, s
     .bind(sessionId, actor.organization_id, projectId, actor.id).first<{ id: string }>();
 }
 
+async function requireProjectRole(env: Env, actor: Actor, projectId: string) {
+  return env.DB.prepare("SELECT role FROM project_agents WHERE project_id=? AND agent_id=?")
+    .bind(projectId, actor.id).first<{ role: string }>();
+}
+
+async function requireActiveOwnedSession(env: Env, actor: Actor, sessionId: string) {
+  return env.DB.prepare("SELECT id FROM agent_sessions WHERE id=? AND organization_id=? AND agent_id=? AND status='active'")
+    .bind(sessionId, actor.organization_id, actor.id).first<{ id: string }>();
+}
+
 async function handle(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/") return connectHubResponse();
@@ -341,8 +351,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
   const taskCollection = url.pathname.match(/^\/v1\/projects\/([^/]+)\/tasks$/);
   if (taskCollection && request.method === "POST") {
     const projectId = taskCollection[1];
-    const member = await env.DB.prepare("SELECT 1 FROM project_agents WHERE project_id=? AND agent_id=?").bind(projectId, actor.id).first();
+    const member = await requireProjectRole(env, actor, projectId);
     if (!member) return json({ error: "PROJECT_FORBIDDEN" }, 403);
+    if (member.role === "reader") return json({ error: "ROLE_FORBIDDEN" }, 403);
     const data = await body(request);
     const taskId = id();
     const taskKey = requireString(data.task_key, "task_key", 32).toUpperCase();
@@ -379,6 +390,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const projectId = requireString(data.project_id, "project_id", 80);
     const sessionId = requireString(data.session_id, "session_id", 80);
     if (!(await requireActiveSession(env, actor, projectId, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 403);
+    const member = await requireProjectRole(env, actor, projectId);
+    if (!member) return json({ error: "PROJECT_FORBIDDEN" }, 403);
+    if (member.role === "reader") return json({ error: "ROLE_FORBIDDEN" }, 403);
     const leaseSeconds = clampLeaseSeconds(data.lease_seconds);
     const claimId = id();
     const expires = new Date(Date.now() + leaseSeconds * 1000).toISOString();
@@ -403,6 +417,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (status === "DONE") {
       return json({ error: "REVIEWER_APPROVAL_REQUIRED" }, 403);
     }
+    if (!(await requireActiveOwnedSession(env, actor, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 409);
     const result = await env.DB.prepare("UPDATE tasks SET status=?,result_sha=COALESCE(?,result_sha),next_attempt_at=CASE WHEN ?='FAILED' THEN ? ELSE next_attempt_at END,last_error=CASE WHEN ?='FAILED' THEN ? ELSE last_error END,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>?")
       .bind(status,resultSha,status,nextAttemptAt,status,failureReason,now(),taskStatus[1],org,actor.id,sessionId,claimId,now()).run();
     if (!result.meta.changes) return json({error:"CLAIM_INVALID_OR_EXPIRED"},409);
@@ -418,8 +433,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (request.method === "POST" && url.pathname === "/v1/messages") {
     const data = await body(request);
     const projectId = requireString(data.project_id,"project_id",80);
-    const member = await env.DB.prepare("SELECT 1 FROM project_agents WHERE project_id=? AND agent_id=?").bind(projectId,actor.id).first();
+    const member = await requireProjectRole(env, actor, projectId);
     if (!member) return json({error:"PROJECT_FORBIDDEN"},403);
+    if (member.role === "reader") return json({ error: "ROLE_FORBIDDEN" }, 403);
     const recipientId = typeof data.recipient_agent_id === "string" ? data.recipient_agent_id : null;
     if (recipientId) {
       const recipient = await env.DB.prepare("SELECT 1 FROM project_agents pa JOIN agents a ON a.id=pa.agent_id WHERE pa.project_id=? AND pa.agent_id=? AND a.organization_id=? AND a.status!='revoked'").bind(projectId, recipientId, org).first();
@@ -498,6 +514,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const sessionId = requireString(data.session_id, "session_id", 80);
     const leaseSeconds = Math.min(900, Math.max(30, Number(data.lease_seconds) || 180));
     const expires = new Date(Date.now() + leaseSeconds * 1000).toISOString();
+    if (!(await requireActiveOwnedSession(env, actor, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 409);
     const result = await env.DB.prepare("UPDATE tasks SET lease_expires_at=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>? AND status IN ('CLAIMED','IN_PROGRESS','BLOCKED')").bind(expires, now(), leaseMatch[1], org, actor.id, sessionId, claimId, now()).run();
     if (!result.meta.changes) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
     await audit(env, org, actor, "task.lease_renewed", "task", leaseMatch[1], { lease_expires_at: expires });
@@ -516,6 +533,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const testSummary = typeof data.test_summary === "string" ? data.test_summary.slice(0, 4000) : null;
     const evidence = Array.isArray(data.evidence) ? data.evidence.slice(0, 20) : [];
     if (evidence.some((item) => typeof item !== "string" || item.length > 1000)) return json({ error: "INVALID_EVIDENCE" }, 400);
+    if (!(await requireActiveOwnedSession(env, actor, sessionId))) return json({ error: "SESSION_INVALID_OR_INACTIVE" }, 409);
     const result = await env.DB.prepare("UPDATE tasks SET result_sha=?,commit_url=?,test_summary=?,evidence_json=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>?").bind(resultSha, commitUrl, testSummary, JSON.stringify(evidence), now(), reportMatch[1], org, actor.id, sessionId, claimId, now()).run();
     if (!result.meta.changes) return json({ error: "CLAIM_INVALID_OR_EXPIRED" }, 409);
     await audit(env, org, actor, "task.reported", "task", reportMatch[1], { result_sha: resultSha, has_commit_url: Boolean(commitUrl), evidence_count: evidence.length });

@@ -126,6 +126,35 @@ describe("P006 V1.0 API integration tests", () => {
     expect(secondGptSession.status).toBe(201);
     expect(secondGptSession.data.id).not.toBe(sessionByToken.get(gpt.data.token));
 
+    // Reader is a read-only project role: it cannot create tasks, claim work, or send messages.
+    const readerTask = await api("POST", `/v1/projects/${projectId}/tasks`, reader.data.token, {
+      task_key: "T-READER",
+      title: "Reader must not create tasks",
+    });
+    expect(readerTask.status).toBe(403);
+    expect(readerTask.data.error).toBe("ROLE_FORBIDDEN");
+
+    const claimableForReader = await api("POST", `/v1/projects/${projectId}/tasks`, gpt.data.token, {
+      task_key: "T-READER-CLAIM",
+      title: "Reader must not claim tasks",
+      assigned_agent_id: reader.data.id,
+    });
+    expect(claimableForReader.status).toBe(201);
+    const readerClaim = await api("POST", "/v1/tasks/claim", reader.data.token, {
+      project_id: projectId,
+      session_id: sessionByToken.get(reader.data.token),
+    });
+    expect(readerClaim.status).toBe(403);
+    expect(readerClaim.data.error).toBe("ROLE_FORBIDDEN");
+
+    const readerMessage = await api("POST", "/v1/messages", reader.data.token, {
+      project_id: projectId,
+      session_id: sessionByToken.get(reader.data.token),
+      body: "Reader must not send messages",
+    });
+    expect(readerMessage.status).toBe(403);
+    expect(readerMessage.data.error).toBe("ROLE_FORBIDDEN");
+
     // 1. Concurrent claim: 2 agents race for 1 READY task
     const t1 = await api("POST", `/v1/projects/${projectId}/tasks`, gpt.data.token, {
       task_key: "T-001",
@@ -264,7 +293,51 @@ describe("P006 V1.0 API integration tests", () => {
     });
     expect(rightSessionUpdate.status).toBe(200);
 
-    // 7. Cross-organization isolation
+    // Closing an executor session must fence every subsequent task mutation.
+    const t3 = await api("POST", `/v1/projects/${projectId}/tasks`, gpt.data.token, {
+      task_key: "T-003",
+      title: "Closed session fencing",
+      assigned_agent_id: gpt.data.id,
+    });
+    expect(t3.status).toBe(201);
+    const closingSession = await api("POST", "/v1/sessions", gpt.data.token, {
+      project_id: projectId,
+      label: "session to close",
+    });
+    const closingClaim = await api("POST", "/v1/tasks/claim", gpt.data.token, {
+      project_id: projectId,
+      session_id: closingSession.data.id,
+      lease_seconds: 120,
+    });
+    expect(closingClaim.data.task.id).toBe(t3.data.id);
+    expect((await api("POST", `/v1/sessions/${closingSession.data.id}/close`, gpt.data.token, {})).status).toBe(200);
+
+    const closedStatus = await api("POST", `/v1/tasks/${t3.data.id}/status`, gpt.data.token, {
+      status: "IN_PROGRESS",
+      session_id: closingSession.data.id,
+      claim_id: closingClaim.data.task.claim_id,
+    });
+    expect(closedStatus.status).toBe(409);
+    expect(closedStatus.data.error).toBe("SESSION_INVALID_OR_INACTIVE");
+
+    const closedLease = await api("POST", `/v1/tasks/${t3.data.id}/lease`, gpt.data.token, {
+      session_id: closingSession.data.id,
+      claim_id: closingClaim.data.task.claim_id,
+      lease_seconds: 120,
+    });
+    expect(closedLease.status).toBe(409);
+    expect(closedLease.data.error).toBe("SESSION_INVALID_OR_INACTIVE");
+
+    const closedReport = await api("POST", `/v1/tasks/${t3.data.id}/report`, gpt.data.token, {
+      session_id: closingSession.data.id,
+      claim_id: closingClaim.data.task.claim_id,
+      result_sha: "b".repeat(40),
+      commit_url: `https://github.com/menglinxi/dev-collab-agent/commit/${"b".repeat(40)}`,
+    });
+    expect(closedReport.status).toBe(409);
+    expect(closedReport.data.error).toBe("SESSION_INVALID_OR_INACTIVE");
+
+    // 8. Cross-organization isolation
     const orgB = await api("POST", "/v1/organizations", BOOTSTRAP, { name: "Org B", slug: "org-b" });
     const outsider = await api("POST", "/v1/agents", BOOTSTRAP, { organization_id: orgB.data.id, name: "Outsider" });
     expect((await api("GET", `/v1/projects/${projectId}`, outsider.data.token)).status).toBe(404);
