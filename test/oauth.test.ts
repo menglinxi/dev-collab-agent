@@ -80,6 +80,10 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     expect(asMetaData.code_challenge_methods_supported).toEqual(["S256"]);
     expect(asMetaData.grant_types_supported).toContain("refresh_token");\n    expect(asMetaData.client_id_metadata_document_supported).toBe(true);
 
+    const readiness = await call("/health/ready");
+    expect(readiness.status).toBe(200);
+    expect((await readiness.json() as any).ready).toBe(true);
+
     // 2. DCR: reject non-chatgpt redirect, accept chatgpt.com
     const badDcr = await call("/register", {
       method: "POST",
@@ -207,6 +211,12 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
       body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tokData.refresh_token, client_id: client.client_id }).toString(),
     });
     expect(refreshReplay.status).toBe(400);
+    const revokedFamilyAccess = await call("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${refreshedData.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+    });
+    expect(revokedFamilyAccess.status).toBe(401);
 
     // 6. Legacy Antigravity dca_ token still works on /mcp
     const antiMcp = await call("/mcp", {
