@@ -126,16 +126,27 @@ describe("generic Agent enrollment", () => {
       "INSERT INTO oauth_refresh_tokens (token_hash,family_id,client_id,agent_id,resource,scope,expires_at) VALUES (?,?,?,?,?,?,?)"
     ).run(sha256(refreshToken), familyId, clientId, controller.data.id, "https://devcol.test/mcp", "devcollab offline_access", expiry);
 
+    const contributorAccessToken = "contributor-access-" + randomUUID();
+    const contributorRefreshToken = "contributor-refresh-" + randomUUID();
+    const contributorFamilyId = "enrollment-contributor-family";
+    sqlite.prepare(
+      "INSERT INTO oauth_access_tokens (token_hash,client_id,agent_id,resource,scope,expires_at,family_id) VALUES (?,?,?,?,?,?,?)"
+    ).run(sha256(contributorAccessToken), clientId, contributor.data.id, "https://devcol.test/mcp", "devcollab offline_access", expiry, contributorFamilyId);
+    sqlite.prepare(
+      "INSERT INTO oauth_refresh_tokens (token_hash,family_id,client_id,agent_id,resource,scope,expires_at) VALUES (?,?,?,?,?,?,?)"
+    ).run(sha256(contributorRefreshToken), contributorFamilyId, clientId, contributor.data.id, "https://devcol.test/mcp", "devcollab offline_access", expiry);
+
     // An Agent Token or a non-manager project member cannot mint invitations.
     const bearerDenied = await api("POST", "/v1/agent-enrollment-invites", controller.data.token, {
       project_id: project.data.id,
     });
     expect(bearerDenied.status).toBe(403);
     expect(bearerDenied.data.error).toBe("OAUTH_CONTROLLER_REQUIRED");
-    const contributorDenied = await api("POST", "/v1/agent-enrollment-invites", accessToken, {
-      project_id: "project-not-owned-by-contributor",
+    const contributorDenied = await api("POST", "/v1/agent-enrollment-invites", contributorAccessToken, {
+      project_id: project.data.id,
     });
-    expect(contributorDenied.status).toBe(404);
+    expect(contributorDenied.status).toBe(403);
+    expect(contributorDenied.data.error).toBe("ROLE_FORBIDDEN");
 
     const escalationDenied = await api("POST", "/v1/agent-enrollment-invites", accessToken, {
       project_id: project.data.id, role: "owner",
@@ -231,6 +242,6 @@ describe("generic Agent enrollment", () => {
     const expired = await api("POST", "/v1/agent-enrollment-redeem", undefined, { invite_token: secondToken });
     expect(expired.status).toBe(409);
     expect(sqlite.prepare("SELECT COUNT(*) AS count FROM agents WHERE organization_id=?").get(organization.data.id))
-      .toEqual({ count: 4 });
+      .toEqual({ count: 3 });
   });
 });
