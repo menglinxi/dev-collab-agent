@@ -286,6 +286,17 @@ function createServer(apiCall: ApiCall): McpServer {
   }, async ({ controller_session_id, ...payload }) =>
     call("POST", "/v1/controller-sessions/" + encodeURIComponent(controller_session_id) + "/close", payload as Json));
 
+  registerTool("devcollab_reply_to_controller", {
+    description: "Reply to the exact Controller Session that originated this task. Requires the current task claim and active executor session; the server derives the destination from tasks.origin_controller_session_id so an executor cannot select another conversation.",
+    inputSchema: {
+      task_id: z.string().min(1).max(80),
+      claim_id: z.string().min(1).max(80),
+      session_id: z.string().min(1).max(80),
+      body: z.string().min(1).max(20000)
+    }
+  }, async ({ task_id, ...payload }) =>
+    call("POST", "/v1/tasks/" + encodeURIComponent(task_id) + "/reply-to-controller", payload as Json));
+
   return server;
 }
 
