@@ -26,7 +26,22 @@ export async function handleOAuth(request:Request, env:Env):Promise<Response|nul
  }
  if(path==="/authorize" && request.method==="GET") {
   const p=url.searchParams, clientId=p.get("client_id")||"", redirect=p.get("redirect_uri")||"", state=p.get("state")||"", challenge=p.get("code_challenge")||"", method=p.get("code_challenge_method")||"", resource=p.get("resource")||origin+"/mcp";
-  const client=await env.DB.prepare("SELECT client_name,redirect_uris_json FROM oauth_clients WHERE client_id=?").bind(clientId).first<{client_name:string;redirect_uris_json:string}>();
+  let client=await env.DB.prepare("SELECT client_name,redirect_uris_json FROM oauth_clients WHERE client_id=?").bind(clientId).first<{client_name:string;redirect_uris_json:string}>();
+  if(!client && /^https:\/\//i.test(clientId)) {
+   try {
+    const metaUrl=new URL(clientId),host=metaUrl.hostname.toLowerCase();
+    if(metaUrl.protocol!=="https:" || metaUrl.port || metaUrl.username || metaUrl.password || !(host==="openai.com" || host.endsWith(".openai.com") || host==="chatgpt.com" || host.endsWith(".chatgpt.com"))) return json({error:"invalid_client"},400);
+    const response=await fetch(metaUrl.toString(),{redirect:"manual",headers:{accept:"application/json"}});
+    if(!response.ok || response.status>=300) return json({error:"invalid_client"},400);
+    const raw=await response.text(); if(raw.length>16384) return json({error:"invalid_client_metadata"},400);
+    const meta=JSON.parse(raw) as {client_name?:string;redirect_uris?:string[];token_endpoint_auth_method?:string};
+    const uris=Array.isArray(meta.redirect_uris)?meta.redirect_uris.filter(x=>typeof x==="string"&&allowedRedirect(x)):[];
+    if(!uris.length || uris.length!==meta.redirect_uris?.length || (meta.token_endpoint_auth_method && meta.token_endpoint_auth_method!=="none")) return json({error:"invalid_client_metadata"},400);
+    const name=typeof meta.client_name==="string"?meta.client_name.slice(0,120):"ChatGPT CIMD client";
+    await env.DB.prepare("INSERT OR IGNORE INTO oauth_clients(client_id,client_name,redirect_uris_json) VALUES(?,?,?)").bind(clientId,name,JSON.stringify(uris)).run();
+    client={client_name:name,redirect_uris_json:JSON.stringify(uris)};
+   } catch { return json({error:"invalid_client_metadata"},400); }
+  }
   if(!client || !JSON.parse(client.redirect_uris_json).includes(redirect) || !allowedRedirect(redirect) || !state || !/^[A-Za-z0-9_-]{43,128}$/.test(challenge) || method!=="S256" || resource!==origin+"/mcp") return json({error:"invalid_request"},400);
   const hidden=(k:string,v:string)=>`<input type="hidden" name="${k}" value="${esc(v)}">`;
   return html(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Authorize DevCollab</title><main style="font:16px system-ui;max-width:480px;margin:10vh auto;padding:24px"><h2>Connect ${esc(client.client_name)}</h2><p>Enter the dedicated DevCollab Agent token for your ChatGPT Agent. It is used only to authorize this connection and is never returned to ChatGPT.</p><form method="post" action="/authorize">${hidden("client_id",clientId)}${hidden("redirect_uri",redirect)}${hidden("state",state)}${hidden("code_challenge",challenge)}${hidden("resource",resource)}<label>ChatGPT Agent Token<br><input name="agent_token" type="password" autocomplete="off" required style="box-sizing:border-box;width:100%;padding:12px;margin:8px 0"></label><button style="padding:12px 20px">Authorize</button></form></main>`);
@@ -60,11 +75,11 @@ export async function handleOAuth(request:Request, env:Env):Promise<Response|nul
    const refresh=getParam("refresh_token"),clientId=getParam("client_id"),resourceParam=getParam("resource");
    const row=await env.DB.prepare("SELECT family_id,agent_id,resource,scope,expires_at,used_at,revoked_at FROM oauth_refresh_tokens WHERE token_hash=? AND client_id=?").bind(await hash(refresh),clientId).first<{family_id:string;agent_id:string;resource:string;scope:string;expires_at:string;used_at:string|null;revoked_at:string|null}>();
    if(!row || row.revoked_at || row.expires_at<=new Date().toISOString() || (resourceParam && resourceParam!==row.resource)) return json({error:"invalid_grant"},400);
-   if(row.used_at) { await env.DB.prepare("UPDATE oauth_refresh_tokens SET revoked_at=? WHERE family_id=? AND revoked_at IS NULL").bind(new Date().toISOString(),row.family_id).run(); return json({error:"invalid_grant",error_description:"Refresh token reuse detected; reauthorization required."},400); }
+   if(row.used_at) { await env.DB.batch([env.DB.prepare("UPDATE oauth_refresh_tokens SET revoked_at=? WHERE family_id=? AND revoked_at IS NULL").bind(new Date().toISOString(),row.family_id),env.DB.prepare("UPDATE oauth_access_tokens SET revoked_at=? WHERE family_id=? AND revoked_at IS NULL").bind(new Date().toISOString(),row.family_id)]); return json({error:"invalid_grant",error_description:"Refresh token reuse detected; reauthorization required."},400); }
    const next=random(48),nextHash=await hash(next),access=random(40),accessExpiry=new Date(Date.now()+3600000).toISOString(),refreshExpiry=new Date(Date.now()+30*86400000).toISOString(),stamp=new Date().toISOString();
    const consumed=await env.DB.prepare("UPDATE oauth_refresh_tokens SET used_at=?,replaced_by_hash=? WHERE token_hash=? AND used_at IS NULL AND revoked_at IS NULL").bind(stamp,nextHash,await hash(refresh)).run();
    if(!consumed.meta.changes) return json({error:"invalid_grant"},400);
-   await env.DB.batch([env.DB.prepare("INSERT INTO oauth_refresh_tokens(token_hash,family_id,client_id,agent_id,resource,scope,expires_at) VALUES(?,?,?,?,?,?,?)").bind(nextHash,row.family_id,clientId,row.agent_id,row.resource,row.scope,refreshExpiry),env.DB.prepare("INSERT INTO oauth_access_tokens(token_hash,client_id,agent_id,resource,scope,expires_at) VALUES(?,?,?,?,?,?)").bind(await hash(access),clientId,row.agent_id,row.resource,row.scope,accessExpiry)]);
+   await env.DB.batch([env.DB.prepare("INSERT INTO oauth_refresh_tokens(token_hash,family_id,client_id,agent_id,resource,scope,expires_at) VALUES(?,?,?,?,?,?,?)").bind(nextHash,row.family_id,clientId,row.agent_id,row.resource,row.scope,refreshExpiry),env.DB.prepare("INSERT INTO oauth_access_tokens(token_hash,client_id,agent_id,resource,scope,expires_at,family_id) VALUES(?,?,?,?,?,?,?)").bind(await hash(access),clientId,row.agent_id,row.resource,row.scope,accessExpiry,row.family_id)]);
    return json({access_token:access,token_type:"Bearer",expires_in:3600,refresh_token:next,refresh_token_expires_in:2592000,scope:row.scope});
   }
   if(grant!=="authorization_code") return json({error:"unsupported_grant_type"},400);
@@ -77,11 +92,16 @@ export async function handleOAuth(request:Request, env:Env):Promise<Response|nul
   const consumed=await env.DB.prepare("UPDATE oauth_authorization_codes SET used_at=? WHERE code_hash=? AND used_at IS NULL").bind(new Date().toISOString(),await hash(code)).run();
   if(!consumed.meta.changes) return json({error:"invalid_grant"},400);
   const access=random(40),refresh=random(48),family=random(24),expiresAt=new Date(Date.now()+3600000).toISOString(),refreshExpires=new Date(Date.now()+30*86400000).toISOString();
-  await env.DB.batch([env.DB.prepare("INSERT INTO oauth_access_tokens(token_hash,client_id,agent_id,resource,scope,expires_at) VALUES(?,?,?,?,?,?)").bind(await hash(access),clientId,row.agent_id,resource,"devcollab",expiresAt),env.DB.prepare("INSERT INTO oauth_refresh_tokens(token_hash,family_id,client_id,agent_id,resource,scope,expires_at) VALUES(?,?,?,?,?,?,?)").bind(await hash(refresh),family,clientId,row.agent_id,resource,"devcollab",refreshExpires)]);
+  await env.DB.batch([env.DB.prepare("INSERT INTO oauth_access_tokens(token_hash,client_id,agent_id,resource,scope,expires_at,family_id) VALUES(?,?,?,?,?,?,?)").bind(await hash(access),clientId,row.agent_id,resource,"devcollab",expiresAt,family),env.DB.prepare("INSERT INTO oauth_refresh_tokens(token_hash,family_id,client_id,agent_id,resource,scope,expires_at) VALUES(?,?,?,?,?,?,?)").bind(await hash(refresh),family,clientId,row.agent_id,resource,"devcollab",refreshExpires)]);
   return json({access_token:access,token_type:"Bearer",expires_in:3600,refresh_token:refresh,refresh_token_expires_in:2592000,scope:"devcollab"});
  }
+ if(request.method==="POST" && path==="/revoke") {
+  const ct=request.headers.get("content-type")||"", form=ct.includes("application/json")?await request.json().catch(()=>({})):await request.formData();
+  const get=(k:string)=>String(form instanceof FormData?form.get(k)||"":(form as Record<string,unknown>)[k]||"");
+  const token=get("token"); if(token) { const h=await hash(token),stamp=new Date().toISOString(); await env.DB.batch([env.DB.prepare("UPDATE oauth_access_tokens SET revoked_at=? WHERE token_hash=?").bind(stamp,h),env.DB.prepare("UPDATE oauth_refresh_tokens SET revoked_at=? WHERE token_hash=? OR family_id=(SELECT family_id FROM oauth_refresh_tokens WHERE token_hash=?)").bind(stamp,h,h),env.DB.prepare("UPDATE oauth_access_tokens SET revoked_at=? WHERE family_id=(SELECT family_id FROM oauth_refresh_tokens WHERE token_hash=?)").bind(stamp,h)]); }
+  return json({},200);
+ }
  return null;
-}
 
 export async function authenticateOAuthToken(token:string,env:Env,resource:string):Promise<{id:string}|null>{
  const row=await env.DB.prepare("SELECT agent_id FROM oauth_access_tokens WHERE token_hash=? AND resource=? AND expires_at>? AND revoked_at IS NULL").bind(await hash(token),resource,new Date().toISOString()).first<{agent_id:string}>();
