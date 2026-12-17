@@ -23,6 +23,10 @@ P0 is being implemented: organization-scoped identity, hashed/revocable agent to
 - State-changing operations append audit events.
 - Production actions require human approval.
 
+## Conversation-scoped Controller Sessions
+
+A ChatGPT conversation creates a separate Controller Session capability. Controller-originated tasks keep their source session ID and executor reports are routed back to that session's inbox. See `docs/CONTROLLER_SESSIONS.md` for the Codex Staging test procedure and explicit limitations.
+
 ## Development
 
 See `docs/DEVELOPMENT.md` and `docs/ANTIGRAVITY_HANDOFF.md`.
