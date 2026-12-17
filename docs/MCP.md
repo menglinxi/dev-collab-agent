@@ -32,6 +32,8 @@ Do not use the bootstrap administrator token as an MCP client credential. Issue 
 | devcollab_send_message | Send a project/task message |
 | devcollab_list_messages | Read messages addressed to the caller or the whole project |
 | devcollab_heartbeat | Refresh Agent online status |
+| devcollab_check_controller_link | Check the authenticated external Agent's Controller link; issue a one-time code when unlinked |
+| devcollab_approve_agent_link | Approve a pairing code as an OAuth-authenticated Controller Agent |
 
 ## Local connection example
 
