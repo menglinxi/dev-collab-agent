@@ -188,7 +188,7 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     expect(mcpTools.status).toBe(200);
     const sseLine = (await mcpTools.text()).split("\n").find((l) => l.startsWith("data: "))!;
     const tools = JSON.parse(sseLine.slice(6)).result.tools;
-    expect(tools).toHaveLength(30);
+    expect(tools).toHaveLength(31);
     expect(tools.map((tool: { name: string }) => tool.name)).toContain("devcollab_check_controller_link");
     expect(tools.map((tool: { name: string }) => tool.name)).toContain("devcollab_approve_agent_link");
     for (const name of [
@@ -198,6 +198,7 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
       "devcollab_controller_send_message",
       "devcollab_controller_list_messages",
       "devcollab_close_controller_session",
+      "devcollab_reply_to_controller",
     ]) expect(tools.map((tool: { name: string }) => tool.name)).toContain(name);
 
     // Agent-scoped health reports current session and OAuth token lifecycle without exposing token values.
