@@ -179,7 +179,7 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     });
     expect(replayRes.status).toBe(400);
 
-    // 5. MCP tools/list with OAuth access token -> 22 tools with securitySchemes
+    // 5. MCP tools/list with OAuth access token -> 30 tools with securitySchemes
     const mcpTools = await call("/mcp", {
       method: "POST",
       headers: { authorization: `Bearer ${tokData.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
@@ -188,9 +188,17 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     expect(mcpTools.status).toBe(200);
     const sseLine = (await mcpTools.text()).split("\n").find((l) => l.startsWith("data: "))!;
     const tools = JSON.parse(sseLine.slice(6)).result.tools;
-    expect(tools).toHaveLength(24);
+    expect(tools).toHaveLength(30);
     expect(tools.map((tool: { name: string }) => tool.name)).toContain("devcollab_check_controller_link");
     expect(tools.map((tool: { name: string }) => tool.name)).toContain("devcollab_approve_agent_link");
+    for (const name of [
+      "devcollab_create_controller_session",
+      "devcollab_controller_create_task",
+      "devcollab_controller_list_tasks",
+      "devcollab_controller_send_message",
+      "devcollab_controller_list_messages",
+      "devcollab_close_controller_session",
+    ]) expect(tools.map((tool: { name: string }) => tool.name)).toContain(name);
 
     // Agent-scoped health reports current session and OAuth token lifecycle without exposing token values.
     const connectionHealth = await call("/v1/connection/health", { headers: { authorization: `Bearer ${gpt.token}` } });
