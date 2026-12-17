@@ -17,5 +17,27 @@
   },
   "compatibility_flags": [
     "nodejs_compat"
-  ]
+  ],
+  "env": {
+    "production": {
+      "name": "dev-collab-agent-prod",
+      "vars": {
+        "ENVIRONMENT": "production"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "dev-collab-agent-prod",
+          "database_id": "f86f3eff-bb0a-4d6c-97e3-f1baca8f8046",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "routes": [
+        {
+          "pattern": "devcollab.pavoflow.ai",
+          "custom_domain": true
+        }
+      ]
+    }
+  }
 }

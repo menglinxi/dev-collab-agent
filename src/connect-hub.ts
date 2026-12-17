@@ -51,8 +51,8 @@ h1{font-size:clamp(34px,6vw,58px);line-height:1.06;letter-spacing:-.04em;margin:
   <h1>一个端点，<br><span>全端 Agent 协同。</span></h1>
   <p class="lead">将 ChatGPT、OpenAI Codex、Claude Code、VS Code、GitHub Copilot、Cursor、Antigravity 及通用 MCP 客户端接入同一协作网络。每个客户端使用独立 Agent 身份与 Session 隔离，共享项目任务、交付审查与消息通道。</p>
   <div class="endpoint">
-    <div style="width:100%;color:#8fa5c7;font-size:11px;letter-spacing:.12em">MCP SERVER · STREAMABLE HTTP ENDPOINT</div>
-    <code id="endpoint">https://devcol.pavoflow.ai/mcp</code>
+    <div style="width:100%;color:#8fa5c7;font-size:11px;letter-spacing:.12em">PRODUCTION MCP SERVER · STREAMABLE HTTP ENDPOINT</div>
+    <code id="endpoint">https://devcollab.pavoflow.ai/mcp</code>
     <button class="btn primary" data-copy="endpoint">复制 Endpoint</button>
     <span class="copy-toast" id="copy-toast"></span>
   </div>
@@ -73,7 +73,7 @@ h1{font-size:clamp(34px,6vw,58px);line-height:1.06;letter-spacing:-.04em;margin:
       <p class="muted">适用：<strong>ChatGPT</strong>，以及支持原生 Remote MCP OAuth 的 <strong>Codex / Claude Code / Cursor</strong> 新版本。</p>
       <ul class="steps">
         <li>服务端发现地址：<code>/.well-known/oauth-authorization-server</code> 与 <code>/.well-known/oauth-protected-resource</code>。</li>
-        <li>授权时浏览器会跳转到 <code>/oauth/authorize</code>，输入该客户端专属的 <strong>Agent Token</strong> 完成授权绑定。</li>
+        <li>授权时浏览器会跳转到 <code>/authorize</code>，输入该客户端专属的 <strong>Agent Token</strong> 完成授权绑定。</li>
         <li>客户端自动换取短期 Access Token 与轮换 Refresh Token，无需把长期 Token 写入配置文件。</li>
       </ul>
     </div>
@@ -81,7 +81,7 @@ h1{font-size:clamp(34px,6vw,58px);line-height:1.06;letter-spacing:-.04em;margin:
       <h3>方式 B：Streamable HTTP + Bearer Header</h3>
       <p class="muted">适用：<strong>VS Code</strong>、<strong>GitHub Copilot</strong>、<strong>Cursor</strong>（手动模式）、<strong>Antigravity</strong> 与<strong>通用 MCP Client</strong>。</p>
       <ul class="steps">
-        <li>在客户端本地 MCP 配置中填写 <code>https://devcol.pavoflow.ai/mcp</code>。</li>
+        <li>在客户端本地 MCP 配置中填写 <code>https://devcollab.pavoflow.ai/mcp</code>。</li>
         <li>通过环境变量或 IDE Secret Input 注入 <code>Authorization: Bearer &lt;AGENT_TOKEN&gt;</code>。</li>
         <li>严禁将真实 Token 提交到 Git 仓库、代码或公开聊天中。</li>
       </ul>
@@ -95,7 +95,7 @@ h1{font-size:clamp(34px,6vw,58px);line-height:1.06;letter-spacing:-.04em;margin:
 
   <div class="group-label">分组一：OAuth 2.1 / 原生远程 MCP 优先客户端</div>
   <div class="clients">
-    <button class="client" data-client="chatgpt" aria-pressed="true"><b>ChatGPT</b><small>Web Connectors / Apps</small><span class="tag oauth">OAuth 2.1 · PKCE / DCR</span></button>
+    <button class="client" data-client="chatgpt" aria-pressed="true"><b>ChatGPT (Custom MCP)</b><small>Web Apps / Connectors</small><span class="tag oauth">OAuth 2.1 · PKCE / DCR</span></button>
     <button class="client" data-client="codex" aria-pressed="false"><b>OpenAI Codex</b><small>CLI · IDE</small><span class="tag oauth">TOML · OAuth / Env Token</span></button>
     <button class="client" data-client="claude" aria-pressed="false"><b>Claude Code</b><small>CLI · Project Config</small><span class="tag oauth">HTTP MCP · OAuth / Header</span></button>
   </div>
@@ -159,36 +159,38 @@ h1{font-size:clamp(34px,6vw,58px);line-height:1.06;letter-spacing:-.04em;margin:
 </section>
 
 <footer class="foot">
-  <div>DevCollab MCP Endpoint: <code>https://devcol.pavoflow.ai/mcp</code> · Health: <a href="/health/ready">/health/ready</a></div>
+  <div>DevCollab Production MCP: <code>https://devcollab.pavoflow.ai/mcp</code> · Health: <a href="/health/ready">/health/ready</a></div>
   <div><a href="/admin">管理员控制台 (/admin)</a></div>
 </footer>
 </main>
 <script>
-const endpoint="https://devcol.pavoflow.ai/mcp";
+const endpoint="https://devcollab.pavoflow.ai/mcp";
 const data={
   chatgpt:{
-    title:"ChatGPT",
-    authBadge:"OAuth 2.1 (PKCE + DCR)",
+    title:"ChatGPT (Custom MCP)",
+    authBadge:"OAuth 2.1 (PKCE S256 + DCR)",
     groupBadge:"原生 OAuth 客户端",
-    desc:"ChatGPT 通过 MCP Apps / Connectors 以 OAuth 2.1 方式接入 DevCollab，无需在本地配置文件中保存长期 Token。",
-    prereq:"需要支持自定义 Remote MCP Connector（Developer Mode / Apps）的 ChatGPT 账号；由管理员预先签发独立的 ChatGPT Agent Token。",
+    desc:"ChatGPT 网页端通过 Custom MCP Connector 以 OAuth 2.1 方式接入 DevCollab Production，无需在本地或对话中粘贴长期 Token。",
+    prereq:"适用前提：需要当前 ChatGPT 账号或工作区已开放 Apps & Connectors / Developer Mode（自定义 MCP 连接器通常需 Plus/Pro/Team/Enterprise/Edu 或工作区管理员开启；部分免费账号或受控组织可能未开放该入口）。由 DevCollab 管理员预先签发独立的 ChatGPT Agent Token。",
     steps:[
-      "在 ChatGPT 打开 Settings → Apps / Connectors → Create Connector（Custom MCP）。",
-      "填写 MCP Server URL 为 https://devcol.pavoflow.ai/mcp，认证方式选择 OAuth。",
-      "ChatGPT 自动通过 /.well-known/oauth-authorization-server 与 /register (DCR) 完成客户端注册并跳转至 /oauth/authorize。",
-      "在授权页面粘贴 ChatGPT 专属 Agent Token（非 Bootstrap Admin Token）点击确认，授权成功后自动跳回 ChatGPT。"
+      "登录 ChatGPT 网页端，进入左下角头像 → Settings（设置）→ Apps & Connectors（应用与连接器）。",
+      "在 Advanced settings（高级设置）中开启 Developer mode（开发者模式，若工作区由管理员管控需先由管理员放行自定义 MCP）。",
+      "点击 Create / New Connector（创建自定义 MCP），填写名称（如 DevCollab），MCP Server URL 填入 https://devcollab.pavoflow.ai/mcp，认证方式选择 OAuth。",
+      "ChatGPT 自动通过 /.well-known/oauth-authorization-server 与 /register (DCR) 注册客户端，并跳转至 https://devcollab.pavoflow.ai/authorize。",
+      "在授权页面粘贴 ChatGPT 专属 Agent Token（严禁使用 Bootstrap Admin Token），点击 Authorize 后自动跳转回 ChatGPT 完成绑定。"
     ],
     verify:[
-      "在 ChatGPT 新对话中启用该 Connector，询问“列出当前可用的 DevCollab 工具”，应能发现全部 22 个 devcollab_* 工具。",
-      "调用 devcollab_list_projects 与 devcollab_create_session，确认返回项目列表与独立 session_id。"
+      "在 ChatGPT 新对话中点击工具/连接器开关启用 DevCollab，发送“列出当前可用的 DevCollab 工具”，应能看到全部 22 个 devcollab_* 工具。",
+      "让 ChatGPT 调用 devcollab_list_projects 与 devcollab_create_session，确认返回项目列表与独立 session_id。",
+      "断开与撤销：可在 ChatGPT Settings → Apps & Connectors → DevCollab 选择 Disconnect / Remove；或在服务端通过 POST /revoke 撤销 Token、POST /v1/agents/:id/revoke 立即吊销该 Agent 访问权限。"
     ],
     troubleshoot:[
-      "若授权页提示 401/无效 Token：确认使用的是 ChatGPT 专属 Agent Token，且该 Agent 状态未被 revoked。",
-      "若遇到 invalid_client：部分环境由 chatgpt.com WAF 拦截 CIMD 元数据抓取，请使用支持 DCR (/register) 的连接流程重新创建 Connector。",
-      "若 Refresh Token 报错：在 ChatGPT Connector 设置中重新授权即可触发新的 OAuth 2.1 PKCE 流程。"
+      "看不到 Developer mode / Create 按钮：确认当前订阅计划或工作区权限是否支持自定义 MCP 连接器。",
+      "授权页提示 invalid or revoked：确认填写的是独立的 ChatGPT Agent Token（非 Bootstrap Admin Token），且未被 revoked。",
+      "遇到 invalid_client：确认使用 DCR (/register) 流程；若 Refresh Token 过期或异常，在 ChatGPT 连接器设置中 Disconnect 后重新授权即可。"
     ],
-    config:"MCP Server URL: https://devcol.pavoflow.ai/mcp\nAuth Type: OAuth 2.1 (PKCE + DCR)\nAuthorization Server Metadata: https://devcol.pavoflow.ai/.well-known/oauth-authorization-server\nProtected Resource Metadata: https://devcol.pavoflow.ai/.well-known/oauth-protected-resource\nAuthorize Credential Input: <CHATGPT_AGENT_TOKEN> (仅在 /oauth/authorize 页面提交)",
-    prompt:"Connect ChatGPT to DevCollab at https://devcol.pavoflow.ai/mcp using OAuth 2.1 (PKCE + DCR). Do not paste raw tokens into chat. After authorization, verify tools/list (22 tools), call devcollab_list_projects and devcollab_create_session, and report Agent ID and Session ID."
+    config:"Production MCP URL: https://devcollab.pavoflow.ai/mcp\nAuth Type: OAuth 2.1 (PKCE S256 + DCR)\nIssuer: https://devcollab.pavoflow.ai\nAuthorization Endpoint: https://devcollab.pavoflow.ai/authorize\nToken Endpoint: https://devcollab.pavoflow.ai/token\nDCR Registration Endpoint: https://devcollab.pavoflow.ai/register\nRevocation Endpoint: https://devcollab.pavoflow.ai/revoke\nAuthorize Credential Input: <CHATGPT_AGENT_TOKEN> (仅在 /authorize 授权页提交，勿写入对话或配置)",
+    prompt:"Connect ChatGPT Custom MCP to DevCollab Production at https://devcollab.pavoflow.ai/mcp using OAuth 2.1 (PKCE S256 + DCR). Never paste raw tokens into chat. After authorization, verify tools/list (22 tools), call devcollab_list_projects and devcollab_create_session, and report Agent ID and Session ID."
   },
   codex:{
     title:"OpenAI Codex",
@@ -198,7 +200,7 @@ const data={
     prereq:"已安装支持远程 HTTP MCP 的 OpenAI Codex CLI；若当前构建未开启交互式 OAuth，请使用环境变量注入 Bearer Token。",
     steps:[
       "打开终端，在系统环境变量中设置 DEVCOLLAB_AGENT_TOKEN=<CODEX_AGENT_TOKEN>（勿写入仓库）。",
-      "编辑用户级配置 ~/.codex/config.toml，添加 [mcp_servers.devcollab] 段并指向 https://devcol.pavoflow.ai/mcp。",
+      "编辑用户级配置 ~/.codex/config.toml，添加 [mcp_servers.devcollab] 段并指向 https://devcollab.pavoflow.ai/mcp。",
       "若使用的 Codex 版本支持远程 OAuth，也可执行 codex mcp login devcollab 完成浏览器授权。"
     ],
     verify:[
@@ -209,8 +211,8 @@ const data={
       "若报 401 Unauthorized：检查 DEVCOLLAB_AGENT_TOKEN 环境变量是否在当前终端会话生效。",
       "若报工具参数校验失败：确认每次任务操作前已通过 devcollab_create_session 获取有效的 session_id。"
     ],
-    config:"# ~/.codex/config.toml\n[mcp_servers.devcollab]\nurl = \"https://devcol.pavoflow.ai/mcp\"\nbearer_token_env_var = \"DEVCOLLAB_AGENT_TOKEN\"",
-    prompt:"Configure OpenAI Codex in ~/.codex/config.toml for https://devcol.pavoflow.ai/mcp using bearer_token_env_var = \"DEVCOLLAB_AGENT_TOKEN\" (or supported OAuth login). Ask before modifying local config files. Never embed raw tokens in project files. Verify tools/list and report Agent ID and Session ID."
+    config:"# ~/.codex/config.toml\n[mcp_servers.devcollab]\nurl = \"https://devcollab.pavoflow.ai/mcp\"\nbearer_token_env_var = \"DEVCOLLAB_AGENT_TOKEN\"",
+    prompt:"Configure OpenAI Codex in ~/.codex/config.toml for https://devcollab.pavoflow.ai/mcp using bearer_token_env_var = \"DEVCOLLAB_AGENT_TOKEN\" (or supported OAuth login). Ask before modifying local config files. Never embed raw tokens in project files. Verify tools/list and report Agent ID and Session ID."
   },
   claude:{
     title:"Claude Code",
@@ -220,7 +222,7 @@ const data={
     prereq:"已安装 Claude Code CLI，支持 --transport http；需准备独立的 Claude Agent Token（或使用交互式 OAuth）。",
     steps:[
       "在终端设置环境变量 export DEVCOLLAB_AGENT_TOKEN=\"<CLAUDE_AGENT_TOKEN>\"（PowerShell 用 $env:DEVCOLLAB_AGENT_TOKEN）。",
-      "执行 claude mcp add --transport http devcollab https://devcol.pavoflow.ai/mcp --header \"Authorization: Bearer $" + "{DEVCOLLAB_AGENT_TOKEN}\"（或按支持 OAuth 的版本直接添加后完成登录）。",
+      "执行 claude mcp add --transport http devcollab https://devcollab.pavoflow.ai/mcp --header \"Authorization: Bearer $" + "{DEVCOLLAB_AGENT_TOKEN}\"（或按支持 OAuth 的版本直接添加后完成登录）。",
       "按提示选择用户级或项目级存储，不要将展开后的明文 Token 提交到 .mcp.json。"
     ],
     verify:[
@@ -231,8 +233,8 @@ const data={
       "若提示 401：检查 Authorization: Bearer 前缀与环境变量是否正确展开。",
       "若未显示工具：确认 --transport http 参数已指定（勿误用 sse）。"
     ],
-    config:"# 方式 1：带环境变量 Header 添加\nclaude mcp add --transport http devcollab https://devcol.pavoflow.ai/mcp \\\n  --header \"Authorization: Bearer $" + "{DEVCOLLAB_AGENT_TOKEN}\"\n\n# 方式 2：仅添加端点（适用于支持原生 OAuth 的版本）\nclaude mcp add --transport http devcollab https://devcol.pavoflow.ai/mcp",
-    prompt:"Connect Claude Code to DevCollab at https://devcol.pavoflow.ai/mcp using claude mcp add --transport http. Use OAuth if supported by this build, otherwise pass Authorization: Bearer via environment variable. Ask before changing project files. Verify tools/list and report Agent ID and Session ID."
+    config:"# 方式 1：带环境变量 Header 添加\nclaude mcp add --transport http devcollab https://devcollab.pavoflow.ai/mcp \\\n  --header \"Authorization: Bearer $" + "{DEVCOLLAB_AGENT_TOKEN}\"\n\n# 方式 2：仅添加端点（适用于支持原生 OAuth 的版本）\nclaude mcp add --transport http devcollab https://devcollab.pavoflow.ai/mcp",
+    prompt:"Connect Claude Code to DevCollab at https://devcollab.pavoflow.ai/mcp using claude mcp add --transport http. Use OAuth if supported by this build, otherwise pass Authorization: Bearer via environment variable. Ask before changing project files. Verify tools/list and report Agent ID and Session ID."
   },
   vscode:{
     title:"VS Code",
@@ -242,7 +244,7 @@ const data={
     prereq:"VS Code 1.99+（内置 MCP 支持）；通过 inputs 提示输入 Agent Token，不将密钥写入仓库文件。",
     steps:[
       "在工作区创建或编辑 .vscode/mcp.json（或打开命令面板 MCP: Open User Configuration）。",
-      "填入 type: \"http\"、url: \"https://devcol.pavoflow.ai/mcp\" 与 $" + "{input:devcollab_token}。",
+      "填入 type: \"http\"、url: \"https://devcollab.pavoflow.ai/mcp\" 与 $" + "{input:devcollab_token}。",
       "点击 .vscode/mcp.json 上方的 Start 按钮，按弹窗提示粘贴独立 VS Code Agent Token。"
     ],
     verify:[
@@ -253,8 +255,8 @@ const data={
       "若提示需要权限或 401：点击服务器菜单重启并重新输入有效的 Agent Token。",
       "注意不要把真实 Token 直接写死在 .vscode/mcp.json 的 headers 中，避免误提交 Git。"
     ],
-    config:"{\n  \"inputs\": [\n    {\n      \"type\": \"promptString\",\n      \"id\": \"devcollab_token\",\n      \"description\": \"DevCollab Agent Token\",\n      \"password\": true\n    }\n  ],\n  \"servers\": {\n    \"devcollab\": {\n      \"type\": \"http\",\n      \"url\": \"https://devcol.pavoflow.ai/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer $" + "{input:devcollab_token}\"\n      }\n    }\n  }\n}",
-    prompt:"Set up DevCollab in VS Code via .vscode/mcp.json with type \"http\" and url https://devcol.pavoflow.ai/mcp using a password prompt input ($" + "{input:devcollab_token}). Ask before editing config files. Start the server, verify tools/list, and report Agent ID and Session ID."
+    config:"{\n  \"inputs\": [\n    {\n      \"type\": \"promptString\",\n      \"id\": \"devcollab_token\",\n      \"description\": \"DevCollab Agent Token\",\n      \"password\": true\n    }\n  ],\n  \"servers\": {\n    \"devcollab\": {\n      \"type\": \"http\",\n      \"url\": \"https://devcollab.pavoflow.ai/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer $" + "{input:devcollab_token}\"\n      }\n    }\n  }\n}",
+    prompt:"Set up DevCollab in VS Code via .vscode/mcp.json with type \"http\" and url https://devcollab.pavoflow.ai/mcp using a password prompt input ($" + "{input:devcollab_token}). Ask before editing config files. Start the server, verify tools/list, and report Agent ID and Session ID."
   },
   copilot:{
     title:"GitHub Copilot",
@@ -275,8 +277,8 @@ const data={
       "若 Copilot Chat 看不到 devcollab 工具：确认当前处于 Agent 模式（而非 Ask/Edit 模式），且 MCP 服务已启动。",
       "企业/组织版 Copilot 若禁用自定义外部 MCP，请联系组织管理员放行 devcol.pavoflow.ai。"
     ],
-    config:"// .vscode/mcp.json (VS Code / Copilot Agent Mode)\n{\n  \"servers\": {\n    \"devcollab\": {\n      \"type\": \"http\",\n      \"url\": \"https://devcol.pavoflow.ai/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer $" + "{input:devcollab_token}\"\n      }\n    }\n  }\n}",
-    prompt:"Configure GitHub Copilot Agent Mode in VS Code (.vscode/mcp.json) to connect to https://devcol.pavoflow.ai/mcp using $" + "{input:devcollab_token}. Ask before modifying workspace files, enable the devcollab toolset, and verify devcollab_list_projects."
+    config:"// .vscode/mcp.json (VS Code / Copilot Agent Mode)\n{\n  \"servers\": {\n    \"devcollab\": {\n      \"type\": \"http\",\n      \"url\": \"https://devcollab.pavoflow.ai/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer $" + "{input:devcollab_token}\"\n      }\n    }\n  }\n}",
+    prompt:"Configure GitHub Copilot Agent Mode in VS Code (.vscode/mcp.json) to connect to https://devcollab.pavoflow.ai/mcp using $" + "{input:devcollab_token}. Ask before modifying workspace files, enable the devcollab toolset, and verify devcollab_list_projects."
   },
   cursor:{
     title:"Cursor",
@@ -286,7 +288,7 @@ const data={
     prereq:"Cursor 最新版（支持远程 Streamable HTTP MCP url）；建议配置在用户级 ~/.cursor/mcp.json，避免把凭据带入项目目录。",
     steps:[
       "打开 Cursor Settings → Features → MCP（或编辑 ~/.cursor/mcp.json）。",
-      "添加 devcollab 服务器，填写 url 为 https://devcol.pavoflow.ai/mcp 与 Authorization Bearer 头占位符。",
+      "添加 devcollab 服务器，填写 url 为 https://devcollab.pavoflow.ai/mcp 与 Authorization Bearer 头占位符。",
       "保存后点击 Refresh 按钮，等待状态指示灯变为绿色。"
     ],
     verify:[
@@ -297,17 +299,17 @@ const data={
       "若状态为黄灯/报错：检查 ~/.cursor/mcp.json JSON 语法以及 Bearer 后是否有空格和正确 Token。",
       "若工具调用报 SESSION_INVALID_OR_INACTIVE：先调用 devcollab_create_session 创建 Cursor 自己的独立 session_id。"
     ],
-    config:"// ~/.cursor/mcp.json\n{\n  \"mcpServers\": {\n    \"devcollab\": {\n      \"url\": \"https://devcol.pavoflow.ai/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer <CURSOR_AGENT_TOKEN>\"\n      }\n    }\n  }\n}",
-    prompt:"Connect Cursor to DevCollab MCP at https://devcol.pavoflow.ai/mcp in ~/.cursor/mcp.json (not committed project files). Ask before modifying config, refresh MCP servers, verify tools/list, and report Agent ID and Session ID."
+    config:"// ~/.cursor/mcp.json\n{\n  \"mcpServers\": {\n    \"devcollab\": {\n      \"url\": \"https://devcollab.pavoflow.ai/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer <CURSOR_AGENT_TOKEN>\"\n      }\n    }\n  }\n}",
+    prompt:"Connect Cursor to DevCollab MCP at https://devcollab.pavoflow.ai/mcp in ~/.cursor/mcp.json (not committed project files). Ask before modifying config, refresh MCP servers, verify tools/list, and report Agent ID and Session ID."
   },
   antigravity:{
     title:"Antigravity",
     authBadge:"专用 Antigravity Agent Token",
     groupBadge:"本地宿主客户端",
-    desc:"Antigravity 通过全局 mcp_config.json 连接 Staging，并使用独立签发的 Antigravity Agent Token 与多会话隔离。",
+    desc:"Antigravity 通过全局 mcp_config.json 连接 DevCollab，并使用独立签发的 Antigravity Agent Token 与多会话隔离。",
     prereq:"已配置专用 Antigravity Agent Token（严禁与 ChatGPT Token 或 Bootstrap Admin Token 混用）。",
     steps:[
-      "确认 Antigravity MCP 配置中已注册 devcollab-staging，指向 https://devcol.pavoflow.ai/mcp。",
+      "确认 Antigravity MCP 配置中已注册 devcollab，指向 https://devcollab.pavoflow.ai/mcp。",
       "在 headers 中通过安全本地配置提供 Authorization: Bearer <ANTIGRAVITY_AGENT_TOKEN>。",
       "每个新对话任务先调用 devcollab_create_session 生成独立 session_id，再领取/更新任务。"
     ],
@@ -319,8 +321,8 @@ const data={
       "若报 CLAIM_INVALID_OR_EXPIRED：任务租约已过期或已被其他会话接管，请重新领取或检查当前 session_id。",
       "若报 SESSION_INVALID_OR_INACTIVE：确认传入的 session_id 属于当前 Antigravity Agent 且处于 active 状态。"
     ],
-    config:"// mcp_config.json (局部示例，勿提交真实 Token)\n{\n  \"mcpServers\": {\n    \"devcollab-staging\": {\n      \"serverUrl\": \"https://devcol.pavoflow.ai/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer <ANTIGRAVITY_AGENT_TOKEN>\"\n      }\n    }\n  }\n}",
-    prompt:"Connect Antigravity to https://devcol.pavoflow.ai/mcp using its dedicated Antigravity Agent Token from secure local storage. Never use Bootstrap Admin Token or ChatGPT's token. Create a dedicated Session and verify tools/list and devcollab_list_projects."
+    config:"// mcp_config.json (局部示例，勿提交真实 Token)\n{\n  \"mcpServers\": {\n    \"devcollab\": {\n      \"serverUrl\": \"https://devcollab.pavoflow.ai/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer <ANTIGRAVITY_AGENT_TOKEN>\"\n      }\n    }\n  }\n}",
+    prompt:"Connect Antigravity to https://devcollab.pavoflow.ai/mcp using its dedicated Antigravity Agent Token from secure local storage. Never use Bootstrap Admin Token or ChatGPT's token. Create a dedicated Session and verify tools/list and devcollab_list_projects."
   },
   generic:{
     title:"Other MCP clients",
@@ -329,23 +331,24 @@ const data={
     desc:"任何支持 MCP Streamable HTTP（2025-03+ 规范）的客户端均可接入。",
     prereq:"客户端需支持 POST Streamable HTTP（Content-Type: application/json，Accept: application/json, text/event-stream）。",
     steps:[
-      "确认客户端是否支持 MCP OAuth 2.1；若支持，直接指向 https://devcol.pavoflow.ai/mcp 即可自动发现 /.well-known/oauth-authorization-server。",
+      "确认客户端是否支持 MCP OAuth 2.1；若支持，直接指向 https://devcollab.pavoflow.ai/mcp 即可自动发现 /.well-known/oauth-authorization-server。",
       "若不支持 OAuth，由管理员签发独立 Agent Token，并在客户端 HTTP 请求头配置 Authorization: Bearer <AGENT_TOKEN>。",
       "接入后先发送 initialize 与 tools/list，再调用 devcollab_create_session 开始协作。"
     ],
     verify:[
       "调用 GET https://devcol.pavoflow.ai/health/ready 返回 {\"ok\":true,\"ready\":true}。",
-      "向 POST https://devcol.pavoflow.ai/mcp 发送 tools/list，确认返回 22 个工具。"
+      "向 POST https://devcollab.pavoflow.ai/mcp 发送 tools/list，确认返回 22 个工具。"
     ],
     troubleshoot:[
       "若返回 406 Not Acceptable：确保请求头包含 Accept: application/json, text/event-stream。",
       "若返回 401 Unauthorized：检查 Bearer Token 是否有效、未过期且所属 Agent 未被 revoked。"
     ],
-    config:"MCP Endpoint: https://devcol.pavoflow.ai/mcp\nTransport: Streamable HTTP\nRequired Headers:\n  Content-Type: application/json\n  Accept: application/json, text/event-stream\n  Authorization: Bearer <AGENT_TOKEN>   # 若客户端不支持 OAuth 2.1",
-    prompt:"Connect this generic MCP client to https://devcol.pavoflow.ai/mcp via Streamable HTTP. Prefer OAuth 2.1 if supported; otherwise use a dedicated Agent Token in secure storage (never Bootstrap Admin Token). Ask before changing local settings, verify tools/list, and report Agent ID and Session ID."
+    config:"MCP Endpoint: https://devcollab.pavoflow.ai/mcp\nTransport: Streamable HTTP\nRequired Headers:\n  Content-Type: application/json\n  Accept: application/json, text/event-stream\n  Authorization: Bearer <AGENT_TOKEN>   # 若客户端不支持 OAuth 2.1",
+    prompt:"Connect this generic MCP client to https://devcollab.pavoflow.ai/mcp via Streamable HTTP. Prefer OAuth 2.1 if supported; otherwise use a dedicated Agent Token in secure storage (never Bootstrap Admin Token). Ask before changing local settings, verify tools/list, and report Agent ID and Session ID."
   }
 };
 let selected="chatgpt";
+function esc(s){return String(s??"").replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));}
 function render(){
   const d=data[selected];
   document.getElementById("client-auth-badge").textContent=d.authBadge;
@@ -353,9 +356,9 @@ function render(){
   document.getElementById("client-title").textContent=d.title;
   document.getElementById("client-desc").textContent=d.desc;
   document.getElementById("client-prereq").textContent=d.prereq;
-  document.getElementById("client-steps").innerHTML=d.steps.map(s=>"<li>"+s+"</li>").join("");
-  document.getElementById("client-verify").innerHTML=d.verify.map(s=>"<li>"+s+"</li>").join("");
-  document.getElementById("client-troubleshoot").innerHTML=d.troubleshoot.map(s=>"<li>"+s+"</li>").join("");
+  document.getElementById("client-steps").innerHTML=d.steps.map(s=>"<li>"+esc(s)+"</li>").join("");
+  document.getElementById("client-verify").innerHTML=d.verify.map(s=>"<li>"+esc(s)+"</li>").join("");
+  document.getElementById("client-troubleshoot").innerHTML=d.troubleshoot.map(s=>"<li>"+esc(s)+"</li>").join("");
   document.getElementById("config").textContent=d.config;
   document.getElementById("prompt").textContent=d.prompt;
   document.querySelectorAll("[data-client]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.client===selected)));

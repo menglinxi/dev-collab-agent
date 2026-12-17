@@ -9,7 +9,7 @@ describe("public Connect Hub", () => {
     expect(response.headers.get("content-type")).toContain("text/html");
     const html = await response.text();
     for (const client of [
-      "ChatGPT",
+      "ChatGPT (Custom MCP)",
       "OpenAI Codex",
       "Claude Code",
       "VS Code",
@@ -20,7 +20,9 @@ describe("public Connect Hub", () => {
     ]) {
       expect(html).toContain(client);
     }
-    expect(html).toContain("https://devcol.pavoflow.ai/mcp");
+    expect(html).toContain("https://devcollab.pavoflow.ai/mcp");
+    expect(html).toContain("https://devcollab.pavoflow.ai/authorize");
+    expect(html).toContain("Developer mode");
     expect(html).toContain("Bootstrap Admin Token");
     expect(html).not.toContain("dca_");
     expect(html).not.toContain("CHATGPT_TOKEN");
