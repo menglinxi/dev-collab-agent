@@ -104,6 +104,24 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     expect(authGet.status).toBe(200);
     expect(await authGet.text()).toContain("Authorize");
 
+    // Invalid token shows clear retry page without granting authorization
+    const badAuthPost = await call("/authorize", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        state: "st123",
+        code_challenge: challenge,
+        resource: "https://devcol.test/mcp",
+        agent_token: "dca_wrong_token_123",
+      }).toString(),
+    });
+    expect(badAuthPost.status).toBe(200);
+    const retryPage = await badAuthPost.text();
+    expect(retryPage).toContain("Authorization not completed");
+    expect(retryPage).toContain("Try again");
+
     const form = new URLSearchParams({
       client_id: client.client_id,
       redirect_uri: redirectUri,
@@ -122,7 +140,7 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     expect(successPage).toContain("Authorization successful");
     expect(successPage).toContain("Return to ChatGPT now");
     expect(successPage).toContain("meta http-equiv=" + '"refresh"');
-    const callbackMatch = successPage.match(/href="(https:\\/\\/chatgpt\\.com[^"]*code=[^"]+)"/);
+    const callbackMatch = successPage.match(/href="(https:\/\/chatgpt\.com[^"]*code=[^"]+)"/);
     expect(callbackMatch).toBeTruthy();
     const loc = new URL(callbackMatch![1].replace(/&amp;/g, "&"));
     const code = loc.searchParams.get("code")!;
