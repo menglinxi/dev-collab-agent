@@ -9,7 +9,15 @@ export interface Env {
   ENVIRONMENT: string;
 }
 
-type Actor = { id: string; organization_id: string; name: string };
+type Actor = {
+  id: string;
+  organization_id: string;
+  name: string;
+  auth_type?: "agent_token" | "oauth";
+  oauth_client_id?: string | null;
+  oauth_client_name?: string | null;
+  oauth_family_id?: string | null;
+};
 type Json = Record<string, unknown>;
 
 const json = (data: unknown, status = 200) =>
@@ -37,9 +45,19 @@ async function authenticate(request: Request, env: Env): Promise<Actor | null> {
   if (!value) return null;
   const hash = await sha256(value);
   let row = await env.DB.prepare("SELECT id, organization_id, name FROM agents WHERE token_hash = ? AND status != 'revoked'").bind(hash).first<Actor>();
-  if (!row) {
+  if (row) {
+    row.auth_type = "agent_token";
+  } else {
     const oauth = await authenticateOAuthToken(value, env, (request.headers.get("x-devcollab-resource-origin") || new URL(request.url).origin) + "/mcp");
-    if (oauth) row = await env.DB.prepare("SELECT id, organization_id, name FROM agents WHERE id=? AND status!='revoked'").bind(oauth.id).first<Actor>();
+    if (oauth) {
+      row = await env.DB.prepare("SELECT id, organization_id, name FROM agents WHERE id=? AND status!='revoked'").bind(oauth.id).first<Actor>();
+      if (row) {
+        row.auth_type = "oauth";
+        row.oauth_client_id = oauth.client_id;
+        row.oauth_client_name = oauth.client_name;
+        row.oauth_family_id = oauth.family_id;
+      }
+    }
   }
   if (!row) return null;
   await env.DB.prepare("UPDATE agents SET status='online', last_seen_at=? WHERE id=?").bind(now(), row.id).run();
@@ -110,10 +128,73 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (!actor) return json({ error: "UNAUTHORIZED" }, 401);
   const org = actor.organization_id;
   if (request.method === "GET" && url.pathname === "/v1/connection/health") {
-    const sessions = await env.DB.prepare("SELECT COUNT(*) AS count FROM agent_sessions WHERE agent_id=? AND status='active'").bind(actor.id).first<{count:number}>();
-    const access = await env.DB.prepare("SELECT COUNT(*) AS count, MIN(expires_at) AS next_expiry FROM oauth_access_tokens WHERE agent_id=? AND revoked_at IS NULL AND expires_at>?").bind(actor.id, now()).first<{count:number;next_expiry:string|null}>();
-    const refresh = await env.DB.prepare("SELECT COUNT(*) AS count, MIN(expires_at) AS next_expiry FROM oauth_refresh_tokens WHERE agent_id=? AND revoked_at IS NULL AND used_at IS NULL AND expires_at>?").bind(actor.id, now()).first<{count:number;next_expiry:string|null}>();
-    return json({ ok: true, agent: { id: actor.id, status: "online" }, sessions: { active: sessions?.count ?? 0 }, oauth: { active_access_tokens: access?.count ?? 0, next_access_expiry: access?.next_expiry ?? null, active_refresh_tokens: refresh?.count ?? 0, next_refresh_expiry: refresh?.next_expiry ?? null }, checked_at: now() });
+    const currentNow = now();
+    const [sessions, accessByClient, refreshByClient] = await Promise.all([
+      env.DB.prepare("SELECT COUNT(*) AS count FROM agent_sessions WHERE agent_id=? AND status='active'").bind(actor.id).first<{count:number}>(),
+      env.DB.prepare("SELECT t.client_id, c.client_name, COUNT(*) AS count, MIN(t.expires_at) AS next_expiry, COUNT(DISTINCT t.family_id) AS families FROM oauth_access_tokens t LEFT JOIN oauth_clients c ON c.client_id=t.client_id WHERE t.agent_id=? AND t.revoked_at IS NULL AND t.expires_at>? GROUP BY t.client_id, c.client_name ORDER BY t.client_id").bind(actor.id, currentNow).all<{client_id:string;client_name:string|null;count:number;next_expiry:string|null;families:number}>(),
+      env.DB.prepare("SELECT t.client_id, c.client_name, COUNT(*) AS count, MIN(t.expires_at) AS next_expiry, COUNT(DISTINCT t.family_id) AS families FROM oauth_refresh_tokens t LEFT JOIN oauth_clients c ON c.client_id=t.client_id WHERE t.agent_id=? AND t.revoked_at IS NULL AND t.used_at IS NULL AND t.expires_at>? GROUP BY t.client_id, c.client_name ORDER BY t.client_id").bind(actor.id, currentNow).all<{client_id:string;client_name:string|null;count:number;next_expiry:string|null;families:number}>(),
+    ]);
+    const clientMap = new Map<string, {
+      client_id: string;
+      client_name: string | null;
+      active_access_tokens: number;
+      next_access_expiry: string | null;
+      active_refresh_tokens: number;
+      next_refresh_expiry: string | null;
+      active_families: number;
+    }>();
+    for (const a of accessByClient.results) {
+      clientMap.set(a.client_id, {
+        client_id: a.client_id,
+        client_name: a.client_name ?? null,
+        active_access_tokens: Number(a.count) || 0,
+        next_access_expiry: a.next_expiry ?? null,
+        active_refresh_tokens: 0,
+        next_refresh_expiry: null,
+        active_families: Number(a.families) || 0,
+      });
+    }
+    for (const r of refreshByClient.results) {
+      const existing = clientMap.get(r.client_id) ?? {
+        client_id: r.client_id,
+        client_name: r.client_name ?? null,
+        active_access_tokens: 0,
+        next_access_expiry: null,
+        active_refresh_tokens: 0,
+        next_refresh_expiry: null,
+        active_families: 0,
+      };
+      existing.active_refresh_tokens = Number(r.count) || 0;
+      existing.next_refresh_expiry = r.next_expiry ?? null;
+      existing.active_families = Math.max(existing.active_families, Number(r.families) || 0);
+      clientMap.set(r.client_id, existing);
+    }
+    const clients = [...clientMap.values()];
+    const scoped = actor.oauth_client_id ? clients.filter((c) => c.client_id === actor.oauth_client_id) : clients;
+    const totalAccess = scoped.reduce((sum, c) => sum + c.active_access_tokens, 0);
+    const totalRefresh = scoped.reduce((sum, c) => sum + c.active_refresh_tokens, 0);
+    const minExpiry = (vals: Array<string | null>) => vals.filter((v): v is string => Boolean(v)).sort()[0] ?? null;
+    return json({
+      ok: true,
+      agent: { id: actor.id, status: "online" },
+      auth: {
+        type: actor.auth_type ?? "agent_token",
+        client_id: actor.oauth_client_id ?? null,
+        client_name: actor.oauth_client_name ?? null,
+        family_id: actor.oauth_family_id ?? null,
+      },
+      sessions: { active: sessions?.count ?? 0 },
+      oauth: {
+        scope: actor.oauth_client_id ? "client" : "agent",
+        client_id: actor.oauth_client_id ?? null,
+        active_access_tokens: totalAccess,
+        next_access_expiry: minExpiry(scoped.map((c) => c.next_access_expiry)),
+        active_refresh_tokens: totalRefresh,
+        next_refresh_expiry: minExpiry(scoped.map((c) => c.next_refresh_expiry)),
+        clients,
+      },
+      checked_at: currentNow,
+    });
   }
 
   if (request.method === "POST" && url.pathname === "/v1/sessions") {

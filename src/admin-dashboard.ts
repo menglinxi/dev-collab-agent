@@ -21,6 +21,13 @@ async function validCookie(request: Request, secret: string) {
   if (!Number.isSafeInteger(timestamp) || Date.now() - timestamp > 12 * 60 * 60 * 1000 || timestamp > Date.now() + 60_000) return false;
   return signature === await sign(secret, issued);
 }
+function validSameOrigin(request: Request, url: URL): boolean {
+  const origin = request.headers.get("origin");
+  if (origin && origin !== url.origin) return false;
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") return false;
+  return true;
+}
 
 const page = `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DevCollab 管理员工作台</title>
@@ -48,7 +55,12 @@ $("agents").querySelectorAll(".agent").forEach(el=>el.onclick=()=>{activeAgent=e
 const target=$("target"),selected=target.value;target.innerHTML='<option value="">项目消息 / 群聊</option>'+agents.map(a=>'<option value="'+esc(a.id)+'">私聊 · '+esc(a.name)+'</option>').join("");target.value=selected;
 const msgs=state.messages||[];$("feed").innerHTML=msgs.map(m=>'<div class="msg '+(m.sender_kind==="admin"?'mine':'')+'"><div class="meta">'+esc(m.sender_name||"未知 Agent")+' → '+esc(m.recipient_name||"项目成员")+' · '+esc(time(m.created_at))+'</div>'+esc(m.body)+'</div>').join("")||'<div class="empty">还没有消息。发送第一条管理员消息开始沟通。</div>';$("feed").scrollTop=$("feed").scrollHeight;
 const tasks=state.tasks||[];const counts={};tasks.forEach(t=>counts[t.status]=(counts[t.status]||0)+1);$("overview").innerHTML='<div class="stat"><span>Agent 数量</span><b>'+agents.length+'</b></div><div class="stat"><span>在线 Agent</span><b>'+agents.filter(a=>a.status==="online").length+'</b></div><div class="stat"><span>任务总数</span><b>'+tasks.length+'</b></div><div class="stat"><span>进行中</span><b>'+((counts.IN_PROGRESS||0)+(counts.CLAIMED||0))+'</b></div><div class="stat"><span>阻塞</span><b>'+(counts.BLOCKED||0)+'</b></div><div class="stat"><span>待审核</span><b>'+((counts.REVIEW||0)+(counts.ACCEPTANCE||0))+'</b></div>';
-$("overview").innerHTML+='<div style="font-weight:700;margin-top:14px">最近 Session</div>'+(state.sessions||[]).slice(0,8).map(s=>'<div class="stat"><span>'+esc(s.agent_name)+' · '+esc(s.label||"session")+'</span><b>'+esc(s.status)+'</b></div>').join("");$("tasks").innerHTML=tasks.map(t=>'<div class="task"><strong>'+esc(t.task_key+" · "+t.title)+'</strong><div style="margin-top:5px"><span class="pill">'+esc(t.status)+'</span></div><div class="muted" style="margin-top:5px">'+esc(t.test_summary||t.last_error||"")+'</div>'+(String(t.commit_url||"").toLowerCase().startsWith("https://")?'<a target="_blank" rel="noreferrer" href="'+esc(t.commit_url)+'" style="color:#9bb5ff">Commit ↗</a>':'')+'</div>').join("")||'<div class="empty">暂无任务</div>'}
+$("overview").innerHTML+='<div style="font-weight:700;margin-top:14px">最近 Session</div>'+(state.sessions||[]).slice(0,8).map(s=>'<div class="stat"><span>'+esc(s.agent_name)+' · '+esc(s.label||"session")+'</span><b>'+esc(s.status)+'</b></div>').join("");
+const grants=state.oauth_grants||[];const clients=state.oauth_clients||[];
+$("overview").innerHTML+='<div style="font-weight:700;margin-top:14px">OAuth 客户端 ('+clients.length+') / 授权 ('+grants.length+')</div>'+(grants.map(g=>'<div class="task" style="padding:8px 0"><div style="display:flex;justify-content:space-between;gap:6px;align-items:center"><b>'+esc(g.client_name||g.client_id)+'</b><span class="pill">'+esc(g.status)+'</span></div><div class="muted" style="font-size:11px">Agent: '+esc(g.agent_name)+' · Client: '+esc(g.client_id)+'</div><div class="muted" style="font-size:11px">Family: '+esc(g.family_id||"-")+' · Access:'+g.active_access_tokens+' / Refresh:'+g.active_refresh_tokens+'</div><div class="muted" style="font-size:11px">到期: '+esc(time(g.refresh_expires_at||g.access_expires_at||g.created_at))+'</div>'+(g.status==="active"?'<div style="display:flex;gap:6px;margin-top:6px"><button class="smallbtn revoke-family" data-family="'+esc(g.family_id||"")+'">撤销授权</button><button class="smallbtn revoke-client" data-client="'+esc(g.client_id)+'">撤销客户端</button></div>':"")+'</div>').join("")||'<div class="muted" style="padding:6px 0">暂无 OAuth 授权记录</div>');
+$("overview").querySelectorAll(".revoke-family").forEach(btn=>btn.onclick=async()=>{const fid=btn.dataset.family;if(!fid||!confirm("确认撤销此授权 family ("+fid+")？"))return;try{const res=await api("/admin/api/oauth/families/"+encodeURIComponent(fid)+"/revoke",{method:"POST",body:JSON.stringify({project_id:$("project").value||null})});$("refreshLabel").textContent="已撤销 family · access:"+res.revoked_access_tokens+" refresh:"+res.revoked_refresh_tokens;await load()}catch(e){alert("撤销失败："+e.message)}});
+$("overview").querySelectorAll(".revoke-client").forEach(btn=>btn.onclick=async()=>{const cid=btn.dataset.client;if(!cid||!confirm("确认独立撤销客户端 "+cid+" 的全部授权？不会影响同 Agent 其他客户端。"))return;try{const res=await api("/admin/api/oauth/clients/"+encodeURIComponent(cid)+"/revoke",{method:"POST",body:JSON.stringify({project_id:$("project").value||null})});$("refreshLabel").textContent="已撤销客户端 · access:"+res.revoked_access_tokens+" refresh:"+res.revoked_refresh_tokens;await load()}catch(e){alert("撤销失败："+e.message)}});
+$("tasks").innerHTML=tasks.map(t=>'<div class="task"><strong>'+esc(t.task_key+" · "+t.title)+'</strong><div style="margin-top:5px"><span class="pill">'+esc(t.status)+'</span></div><div class="muted" style="margin-top:5px">'+esc(t.test_summary||t.last_error||"")+'</div>'+(String(t.commit_url||"").toLowerCase().startsWith("https://")?'<a target="_blank" rel="noreferrer" href="'+esc(t.commit_url)+'" style="color:#9bb5ff">Commit ↗</a>':'')+'</div>').join("")||'<div class="empty">暂无任务</div>'}
 $("loginBtn").onclick=async()=>{try{await api("/admin/login",{method:"POST",body:JSON.stringify({token:$("secret").value})});$("secret").value="";showApp();await load()}catch(e){$("loginError").textContent="登录失败，请检查管理员密钥"}};
 $("secret").addEventListener("keydown",e=>{if(e.key==="Enter")$("loginBtn").click()});
 $("logout").onclick=async()=>{await api("/admin/logout",{method:"POST",body:"{}"}).catch(()=>{});showLogin()};
@@ -83,16 +95,155 @@ export async function handleAdminDashboard(request: Request, env: Env): Promise<
     const projectId = url.searchParams.get("project_id");
     const projects = await env.DB.prepare("SELECT id,project_key,name,repository_url,default_branch,phase FROM projects ORDER BY created_at DESC").all();
     const chosen = projectId || (projects.results[0] as {id:string}|undefined)?.id;
-    if (!chosen) return json({ projects: projects.results, agents: [], tasks: [], messages: [] });
+    if (!chosen) return json({ projects: projects.results, agents: [], tasks: [], messages: [], sessions: [], oauth_clients: [], oauth_grants: [] });
     const project = await env.DB.prepare("SELECT id,organization_id FROM projects WHERE id=?").bind(chosen).first<{id:string;organization_id:string}>();
     if (!project) return json({ error: "PROJECT_NOT_FOUND" }, 404);
-    const [agents, tasks, messages] = await Promise.all([
+    const currentNow = new Date().toISOString();
+    const [agents, tasks, messages, sessions, rawClients, accessRows, refreshRows] = await Promise.all([
       env.DB.prepare("SELECT a.id,a.name,a.kind,a.status,a.last_seen_at,a.created_at FROM agents a JOIN project_agents pa ON pa.agent_id=a.id WHERE pa.project_id=? AND a.organization_id=? ORDER BY a.created_at").bind(chosen,project.organization_id).all(),
       env.DB.prepare("SELECT id,task_key,title,status,priority,assigned_agent_id,claimed_by_agent_id,result_sha,commit_url,test_summary,last_error,updated_at FROM tasks WHERE project_id=? AND organization_id=? ORDER BY updated_at DESC LIMIT 200").bind(chosen,project.organization_id).all(),
-      env.DB.prepare("SELECT m.id,m.body,m.created_at,m.sender_agent_id,m.recipient_agent_id,sa.name AS sender_name,sa.kind AS sender_kind,ra.name AS recipient_name FROM messages m LEFT JOIN agents sa ON sa.id=m.sender_agent_id LEFT JOIN agents ra ON ra.id=m.recipient_agent_id WHERE m.project_id=? AND m.organization_id=? ORDER BY m.created_at DESC LIMIT 300").bind(chosen,project.organization_id).all()
+      env.DB.prepare("SELECT m.id,m.body,m.created_at,m.sender_agent_id,m.recipient_agent_id,sa.name AS sender_name,sa.kind AS sender_kind,ra.name AS recipient_name FROM messages m LEFT JOIN agents sa ON sa.id=m.sender_agent_id LEFT JOIN agents ra ON ra.id=m.recipient_agent_id WHERE m.project_id=? AND m.organization_id=? ORDER BY m.created_at DESC LIMIT 300").bind(chosen,project.organization_id).all(),
+      env.DB.prepare("SELECT s.id,s.agent_id,s.label,s.status,s.created_at,s.last_seen_at,s.closed_at,a.name AS agent_name FROM agent_sessions s JOIN agents a ON a.id=s.agent_id WHERE s.project_id=? AND s.organization_id=? ORDER BY s.last_seen_at DESC LIMIT 100").bind(chosen,project.organization_id).all(),
+      env.DB.prepare("SELECT client_id,client_name,redirect_uris_json,created_at FROM oauth_clients ORDER BY created_at DESC LIMIT 100").all<{client_id:string;client_name:string;redirect_uris_json:string;created_at:string}>(),
+      env.DB.prepare("SELECT t.family_id,t.client_id,c.client_name,t.agent_id,a.name AS agent_name,t.resource,t.scope,t.created_at,t.expires_at,t.revoked_at FROM oauth_access_tokens t JOIN agents a ON a.id=t.agent_id JOIN project_agents pa ON pa.agent_id=a.id LEFT JOIN oauth_clients c ON c.client_id=t.client_id WHERE pa.project_id=? AND a.organization_id=? ORDER BY t.created_at DESC LIMIT 200").bind(chosen,project.organization_id).all<{family_id:string|null;client_id:string;client_name:string|null;agent_id:string;agent_name:string;resource:string;scope:string;created_at:string;expires_at:string;revoked_at:string|null}>().catch(() => ({ results: [] })),
+      env.DB.prepare("SELECT t.family_id,t.client_id,c.client_name,t.agent_id,a.name AS agent_name,t.resource,t.scope,t.created_at,t.expires_at,t.used_at,t.revoked_at FROM oauth_refresh_tokens t JOIN agents a ON a.id=t.agent_id JOIN project_agents pa ON pa.agent_id=a.id LEFT JOIN oauth_clients c ON c.client_id=t.client_id WHERE pa.project_id=? AND a.organization_id=? ORDER BY t.created_at DESC LIMIT 200").bind(chosen,project.organization_id).all<{family_id:string|null;client_id:string;client_name:string|null;agent_id:string;agent_name:string;resource:string;scope:string;created_at:string;expires_at:string;used_at:string|null;revoked_at:string|null}>().catch(() => ({ results: [] })),
     ]);
-    const sessions = await env.DB.prepare("SELECT s.id,s.agent_id,s.label,s.status,s.created_at,s.last_seen_at,s.closed_at,a.name AS agent_name FROM agent_sessions s JOIN agents a ON a.id=s.agent_id WHERE s.project_id=? AND s.organization_id=? ORDER BY s.last_seen_at DESC LIMIT 100").bind(chosen,project.organization_id).all();
-    return json({ projects: projects.results, project_id: chosen, agents: agents.results, tasks: tasks.results, messages: messages.results.reverse(), sessions: sessions.results });
+    type GrantEntry = {
+      family_id: string | null;
+      client_id: string;
+      client_name: string | null;
+      agent_id: string;
+      agent_name: string;
+      resource: string;
+      scope: string;
+      created_at: string;
+      access_expires_at: string | null;
+      refresh_expires_at: string | null;
+      active_access_tokens: number;
+      active_refresh_tokens: number;
+      revoked_at: string | null;
+      status: "active" | "revoked" | "expired";
+    };
+    const grantMap = new Map<string, GrantEntry>();
+    const ensureGrant = (row: { family_id: string | null; client_id: string; client_name: string | null; agent_id: string; agent_name: string; resource: string; scope: string; created_at: string }) => {
+      const key = row.family_id ? `fam:${row.family_id}` : `ca:${row.client_id}:${row.agent_id}`;
+      let entry = grantMap.get(key);
+      if (!entry) {
+        entry = {
+          family_id: row.family_id,
+          client_id: row.client_id,
+          client_name: row.client_name ?? null,
+          agent_id: row.agent_id,
+          agent_name: row.agent_name,
+          resource: row.resource,
+          scope: row.scope,
+          created_at: row.created_at,
+          access_expires_at: null,
+          refresh_expires_at: null,
+          active_access_tokens: 0,
+          active_refresh_tokens: 0,
+          revoked_at: null,
+          status: "expired",
+        };
+        grantMap.set(key, entry);
+      }
+      if (row.created_at < entry.created_at) entry.created_at = row.created_at;
+      return entry;
+    };
+    for (const row of accessRows.results) {
+      const entry = ensureGrant(row);
+      if (!entry.access_expires_at || row.expires_at > entry.access_expires_at) entry.access_expires_at = row.expires_at;
+      if (row.revoked_at && (!entry.revoked_at || row.revoked_at > entry.revoked_at)) entry.revoked_at = row.revoked_at;
+      if (!row.revoked_at && row.expires_at > currentNow) entry.active_access_tokens += 1;
+    }
+    for (const row of refreshRows.results) {
+      const entry = ensureGrant(row);
+      if (!entry.refresh_expires_at || row.expires_at > entry.refresh_expires_at) entry.refresh_expires_at = row.expires_at;
+      if (row.revoked_at && (!entry.revoked_at || row.revoked_at > entry.revoked_at)) entry.revoked_at = row.revoked_at;
+      if (!row.revoked_at && !row.used_at && row.expires_at > currentNow) entry.active_refresh_tokens += 1;
+    }
+    const oauthGrants = [...grantMap.values()].map((g) => {
+      const hasActive = g.active_access_tokens > 0 || g.active_refresh_tokens > 0;
+      const status: "active" | "revoked" | "expired" = hasActive ? "active" : (g.revoked_at ? "revoked" : "expired");
+      return { ...g, status };
+    }).sort((a, b) => b.created_at.localeCompare(a.created_at));
+    const oauthClients = rawClients.results.map((c) => {
+      const matching = oauthGrants.filter((g) => g.client_id === c.client_id);
+      let redirectUris: string[] = [];
+      try { redirectUris = JSON.parse(c.redirect_uris_json); } catch { redirectUris = []; }
+      return {
+        client_id: c.client_id,
+        client_name: c.client_name,
+        redirect_uris: redirectUris,
+        token_endpoint_auth_method: "none",
+        created_at: c.created_at,
+        active_grants: matching.filter((g) => g.status === "active").length,
+        total_grants: matching.length,
+      };
+    });
+    return json({ projects: projects.results, project_id: chosen, agents: agents.results, tasks: tasks.results, messages: messages.results.reverse(), sessions: sessions.results, oauth_clients: oauthClients, oauth_grants: oauthGrants });
+  }
+  if (request.method === "POST" && !validSameOrigin(request, url)) {
+    return json({ error: "INVALID_ORIGIN" }, 403);
+  }
+  const familyRevokeMatch = url.pathname.match(/^\/admin\/api\/oauth\/families\/([^/]+)\/revoke$/);
+  if (familyRevokeMatch && request.method === "POST") {
+    const familyId = decodeURIComponent(familyRevokeMatch[1]);
+    const data = await request.json().catch(() => ({})) as { project_id?: string | null };
+    const [accMeta, refMeta] = await Promise.all([
+      env.DB.prepare("SELECT t.client_id,t.agent_id,a.organization_id FROM oauth_access_tokens t JOIN agents a ON a.id=t.agent_id WHERE t.family_id=? LIMIT 1").bind(familyId).first<{client_id:string;agent_id:string;organization_id:string}>(),
+      env.DB.prepare("SELECT t.client_id,t.agent_id,a.organization_id FROM oauth_refresh_tokens t JOIN agents a ON a.id=t.agent_id WHERE t.family_id=? LIMIT 1").bind(familyId).first<{client_id:string;agent_id:string;organization_id:string}>(),
+    ]);
+    const meta = accMeta ?? refMeta;
+    if (!meta) return json({ error: "OAUTH_FAMILY_NOT_FOUND" }, 404);
+    if (data.project_id) {
+      const proj = await env.DB.prepare("SELECT id,organization_id FROM projects WHERE id=?").bind(data.project_id).first<{id:string;organization_id:string}>();
+      if (!proj || proj.organization_id !== meta.organization_id) return json({ error: "PROJECT_SCOPE_MISMATCH" }, 403);
+    }
+    const stamp = new Date().toISOString();
+    const [accRes, refRes] = await env.DB.batch([
+      env.DB.prepare("UPDATE oauth_access_tokens SET revoked_at=? WHERE family_id=? AND revoked_at IS NULL").bind(stamp, familyId),
+      env.DB.prepare("UPDATE oauth_refresh_tokens SET revoked_at=? WHERE family_id=? AND revoked_at IS NULL").bind(stamp, familyId),
+    ]);
+    const revokedAccess = accRes.meta.changes ?? 0;
+    const revokedRefresh = refRes.meta.changes ?? 0;
+    const adminActor = await env.DB.prepare("SELECT id FROM agents WHERE organization_id=? AND kind='admin' ORDER BY created_at LIMIT 1").bind(meta.organization_id).first<{id:string}>();
+    await env.DB.prepare("INSERT INTO audit_events (id,organization_id,actor_type,actor_id,action,resource_type,resource_id,metadata_json) VALUES (?,?, 'admin',?,'admin.oauth_family_revoked','oauth_family',?,?)")
+      .bind(crypto.randomUUID(), meta.organization_id, adminActor?.id ?? meta.agent_id, familyId, JSON.stringify({ client_id: meta.client_id, agent_id: meta.agent_id, revoked_access_tokens: revokedAccess, revoked_refresh_tokens: revokedRefresh })).run();
+    return json({ ok: true, scope: "family", family_id: familyId, client_id: meta.client_id, agent_id: meta.agent_id, revoked_access_tokens: revokedAccess, revoked_refresh_tokens: revokedRefresh, already_revoked: revokedAccess === 0 && revokedRefresh === 0 });
+  }
+  const clientRevokeMatch = url.pathname.match(/^\/admin\/api\/oauth\/clients\/([^/]+)\/revoke$/);
+  if (clientRevokeMatch && request.method === "POST") {
+    const clientId = decodeURIComponent(clientRevokeMatch[1]);
+    const data = await request.json().catch(() => ({})) as { project_id?: string | null };
+    const clientExists = await env.DB.prepare("SELECT client_id FROM oauth_clients WHERE client_id=?").bind(clientId).first<{client_id:string}>();
+    const tokenOrg = await env.DB.prepare("SELECT a.organization_id FROM oauth_access_tokens t JOIN agents a ON a.id=t.agent_id WHERE t.client_id=? UNION SELECT a.organization_id FROM oauth_refresh_tokens t JOIN agents a ON a.id=t.agent_id WHERE t.client_id=?").bind(clientId, clientId).all<{organization_id:string}>();
+    if (!clientExists && !tokenOrg.results.length) return json({ error: "OAUTH_CLIENT_NOT_FOUND" }, 404);
+    let scopedOrgId: string | null = null;
+    if (data.project_id) {
+      const proj = await env.DB.prepare("SELECT id,organization_id FROM projects WHERE id=?").bind(data.project_id).first<{id:string;organization_id:string}>();
+      if (!proj) return json({ error: "PROJECT_NOT_FOUND" }, 404);
+      scopedOrgId = proj.organization_id;
+    }
+    const stamp = new Date().toISOString();
+    const [accRes, refRes] = scopedOrgId
+      ? await env.DB.batch([
+          env.DB.prepare("UPDATE oauth_access_tokens SET revoked_at=? WHERE client_id=? AND revoked_at IS NULL AND agent_id IN (SELECT id FROM agents WHERE organization_id=?)").bind(stamp, clientId, scopedOrgId),
+          env.DB.prepare("UPDATE oauth_refresh_tokens SET revoked_at=? WHERE client_id=? AND revoked_at IS NULL AND agent_id IN (SELECT id FROM agents WHERE organization_id=?)").bind(stamp, clientId, scopedOrgId),
+        ])
+      : await env.DB.batch([
+          env.DB.prepare("UPDATE oauth_access_tokens SET revoked_at=? WHERE client_id=? AND revoked_at IS NULL").bind(stamp, clientId),
+          env.DB.prepare("UPDATE oauth_refresh_tokens SET revoked_at=? WHERE client_id=? AND revoked_at IS NULL").bind(stamp, clientId),
+        ]);
+    const revokedAccess = accRes.meta.changes ?? 0;
+    const revokedRefresh = refRes.meta.changes ?? 0;
+    const auditOrgs = scopedOrgId ? [scopedOrgId] : tokenOrg.results.map((r) => r.organization_id);
+    for (const orgId of auditOrgs) {
+      const adminActor = await env.DB.prepare("SELECT id FROM agents WHERE organization_id=? AND kind='admin' ORDER BY created_at LIMIT 1").bind(orgId).first<{id:string}>();
+      await env.DB.prepare("INSERT INTO audit_events (id,organization_id,actor_type,actor_id,action,resource_type,resource_id,metadata_json) VALUES (?,?, 'admin',?,'admin.oauth_client_revoked','oauth_client',?,?)")
+        .bind(crypto.randomUUID(), orgId, adminActor?.id ?? clientId, clientId, JSON.stringify({ client_id: clientId, revoked_access_tokens: revokedAccess, revoked_refresh_tokens: revokedRefresh })).run();
+    }
+    return json({ ok: true, scope: "client", client_id: clientId, organization_id: scopedOrgId, revoked_access_tokens: revokedAccess, revoked_refresh_tokens: revokedRefresh, already_revoked: revokedAccess === 0 && revokedRefresh === 0 });
   }
   if (url.pathname === "/admin/api/messages" && request.method === "POST") {
     const data = await request.json().catch(() => ({})) as {project_id?:string;recipient_agent_id?:string|null;body?:string};

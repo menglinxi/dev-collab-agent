@@ -283,4 +283,202 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
       expect((await res.json() as any).error).toBe("invalid_client_metadata");
     }
   });
+
+  it("supports multi-client isolation, dual-path /revoke, per-client health, admin grant visibility & independent revocation", async () => {
+    const sqlite = new DatabaseSync(":memory:");
+    for (const f of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql", "0007_oauth_lifecycle.sql"]) {
+      sqlite.exec(readFileSync(resolve("migrations", f), "utf8"));
+    }
+    const env = { DB: createD1(sqlite), BOOTSTRAP_ADMIN_TOKEN: "boot-secret", ENVIRONMENT: "test" } as Env;
+    const call = (path: string, init?: RequestInit) => worker.fetch(new Request(`https://devcol.test${path}`, init), env, {} as ExecutionContext);
+    const adminCall = async (path: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers || {});
+      headers.set("authorization", "Bearer boot-secret");
+      if (init?.body && !headers.has("content-type")) headers.set("content-type", "application/json");
+      const res = await call(path, { ...init, headers });
+      return res.json() as Promise<any>;
+    };
+
+    const org = await adminCall("/v1/organizations", { method: "POST", body: JSON.stringify({ name: "Org Multi", slug: "org-multi" }) });
+    const agent = await adminCall("/v1/agents", { method: "POST", body: JSON.stringify({ organization_id: org.id, name: "MultiClientAgent", kind: "external" }) });
+    const projRes = await call("/v1/projects", {
+      method: "POST",
+      headers: { authorization: `Bearer ${agent.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ project_key: "P-MC", name: "MultiClient" }),
+    });
+    const project = await projRes.json() as any;
+
+    const registerAndAuthorize = async (clientName: string, redirectUri: string) => {
+      const dcrRes = await call("/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ client_name: clientName, redirect_uris: [redirectUri], token_endpoint_auth_method: "none" }),
+      });
+      expect(dcrRes.status).toBe(201);
+      const client = await dcrRes.json() as any;
+
+      const verifier = `${clientName.replace(/[^a-zA-Z0-9]/g, "")}_verifier_`.padEnd(48, "x");
+      const challenge = createHash("sha256").update(verifier).digest("base64url");
+
+      const authGet = await call(`/authorize?client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=st_${clientName}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent("https://devcol.test/mcp")}`);
+      const getHtml = await authGet.text();
+      expect(getHtml).toContain("DevCollab Agent Token");
+      expect(getHtml).not.toContain("ChatGPT Agent Token");
+
+      const authPost = await call("/authorize", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: client.client_id,
+          redirect_uri: redirectUri,
+          state: `st_${clientName}`,
+          code_challenge: challenge,
+          resource: "https://devcol.test/mcp",
+          agent_token: agent.token,
+        }).toString(),
+      });
+      const postHtml = await authPost.text();
+      expect(postHtml).toContain("DevCollab Agent Token");
+      expect(postHtml).not.toContain("ChatGPT Agent Token");
+      const codeMatch = postHtml.match(/code=([^&"]+)/);
+      expect(codeMatch).toBeTruthy();
+      const code = decodeURIComponent(codeMatch![1]);
+
+      const tokRes = await call("/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ grant_type: "authorization_code", code, client_id: client.client_id, redirect_uri: redirectUri, code_verifier: verifier }).toString(),
+      });
+      expect(tokRes.status).toBe(200);
+      const tok = await tokRes.json() as any;
+      return { client, tok };
+    };
+
+    const chatgpt = await registerAndAuthorize("ChatGPT Web", "https://chatgpt.com/connector_platform_oauth_redirect");
+    const codexA = await registerAndAuthorize("Codex CLI", "http://127.0.0.1:1455/callback");
+    const codexB = await registerAndAuthorize("Codex CLI 2", "http://localhost:43210/callback");
+
+    // 1. OAuth auth context & per-client connection health grouping
+    const healthCodex = await call("/v1/connection/health", { headers: { authorization: `Bearer ${codexA.tok.access_token}` } });
+    expect(healthCodex.status).toBe(200);
+    const healthData = await healthCodex.json() as any;
+    expect(healthData.auth.type).toBe("oauth");
+    expect(healthData.auth.client_id).toBe(codexA.client.client_id);
+    expect(healthData.auth.client_name).toBe("Codex CLI");
+    expect(healthData.oauth.scope).toBe("client");
+    expect(healthData.oauth.client_id).toBe(codexA.client.client_id);
+    expect(healthData.oauth.clients.length).toBe(3);
+
+    // 2. Dual-path /revoke: revoking access_token revokes paired refresh_token in same family without affecting other clients
+    const revokeViaAccess = await call("/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: codexA.tok.access_token }).toString(),
+    });
+    expect(revokeViaAccess.status).toBe(200);
+
+    // Repeat revoke & invalid token still return 200
+    const repeatRevoke = await call("/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: codexA.tok.access_token }),
+    });
+    expect(repeatRevoke.status).toBe(200);
+    const invalidRevoke = await call("/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: "non-existent-token" }),
+    });
+    expect(invalidRevoke.status).toBe(200);
+
+    // codexA access_token & refresh_token are both revoked
+    const codexAMcp = await call("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${codexA.tok.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list" }),
+    });
+    expect(codexAMcp.status).toBe(401);
+    const codexARefresh = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: codexA.tok.refresh_token, client_id: codexA.client.client_id }).toString(),
+    });
+    expect(codexARefresh.status).toBe(400);
+
+    // chatgpt & codexB remain active
+    const chatgptMcp = await call("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${chatgpt.tok.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/list" }),
+    });
+    expect(chatgptMcp.status).toBe(200);
+
+    // 3. Admin API auth, sensitive-field redaction, CSRF Origin check & independent client/family revocation
+    const unauthAdmin = await call("/admin/api/state");
+    expect(unauthAdmin.status).toBe(401);
+    const unauthRevoke = await call(`/admin/api/oauth/clients/${encodeURIComponent(codexB.client.client_id)}/revoke`, { method: "POST", body: "{}" });
+    expect(unauthRevoke.status).toBe(401);
+
+    const loginRes = await call("/admin/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: "boot-secret" }),
+    });
+    expect(loginRes.status).toBe(200);
+    const cookie = loginRes.headers.get("set-cookie")!.split(";")[0];
+
+    const stateRes = await call(`/admin/api/state?project_id=${encodeURIComponent(project.id)}`, { headers: { cookie } });
+    expect(stateRes.status).toBe(200);
+    const stateText = await stateRes.text();
+    expect(stateText).not.toContain("token_hash");
+    expect(stateText).not.toContain(chatgpt.tok.access_token);
+    expect(stateText).not.toContain(chatgpt.tok.refresh_token);
+    expect(stateText).not.toContain(agent.token);
+    const stateJson = JSON.parse(stateText);
+    expect(stateJson.oauth_clients.length).toBeGreaterThanOrEqual(3);
+    expect(stateJson.oauth_grants.length).toBe(3);
+
+    // Cross-origin POST rejected
+    const csrfRes = await call(`/admin/api/oauth/clients/${encodeURIComponent(codexB.client.client_id)}/revoke`, {
+      method: "POST",
+      headers: { cookie, origin: "https://evil.example", "content-type": "application/json" },
+      body: JSON.stringify({ project_id: project.id }),
+    });
+    expect(csrfRes.status).toBe(403);
+
+    // Independent client revocation for codexB does not affect chatgpt
+    const clientRevokeRes = await call(`/admin/api/oauth/clients/${encodeURIComponent(codexB.client.client_id)}/revoke`, {
+      method: "POST",
+      headers: { cookie, origin: "https://devcol.test", "content-type": "application/json" },
+      body: JSON.stringify({ project_id: project.id }),
+    });
+    expect(clientRevokeRes.status).toBe(200);
+    const clientRevokeJson = await clientRevokeRes.json() as any;
+    expect(clientRevokeJson.revoked_access_tokens).toBe(1);
+    expect(clientRevokeJson.revoked_refresh_tokens).toBe(1);
+
+    const codexBMcp = await call("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${codexB.tok.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 12, method: "tools/list" }),
+    });
+    expect(codexBMcp.status).toBe(401);
+
+    const chatgptStillOk = await call("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${chatgpt.tok.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 13, method: "tools/list" }),
+    });
+    expect(chatgptStillOk.status).toBe(200);
+
+    // 4. Whole-agent revoke regression: revoking agent cuts off remaining chatgpt OAuth access too
+    const wholeRevoke = await adminCall(`/v1/agents/${agent.id}/revoke`, { method: "POST", body: "{}" });
+    expect(wholeRevoke.ok).toBe(true);
+    const chatgptAfterAgentRevoke = await call("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${chatgpt.tok.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 14, method: "tools/list" }),
+    });
+    expect(chatgptAfterAgentRevoke.status).toBe(401);
+  });
 });
