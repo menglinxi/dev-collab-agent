@@ -1,4 +1,5 @@
 import { createAgentMcpHandler } from "./mcp";
+import { handleAdminDashboard } from "./admin-dashboard";
 import { authenticateOAuthToken, handleOAuth } from "./oauth";
 import { canManageProject, clampLeaseSeconds, isGitCommitSha, isGitHubCommitUrl } from "./domain";
 export interface Env {
@@ -462,6 +463,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
+      const adminResponse = await handleAdminDashboard(request, env);
+      if (adminResponse) return adminResponse;
       const oauthResponse = await handleOAuth(request, env);
       if (oauthResponse) return oauthResponse;
       if (new URL(request.url).pathname === "/mcp") {
