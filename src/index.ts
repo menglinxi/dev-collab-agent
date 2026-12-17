@@ -735,7 +735,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
       commitUrl ? "Commit: " + commitUrl : "",
       testSummary ? "Tests: " + testSummary : "",
       evidence.length ? "Evidence: " + evidence.join(", ") : ""
-    ].filter(Boolean).join("\\n");
+    ].filter(Boolean).join("\n");
     const results = await env.DB.batch([
       env.DB.prepare("UPDATE tasks SET result_sha=?,commit_url=?,test_summary=?,evidence_json=?,updated_at=? WHERE id=? AND organization_id=? AND claimed_by_agent_id=? AND claimed_session_id=? AND claim_id=? AND lease_expires_at>?")
         .bind(resultSha, commitUrl, testSummary, JSON.stringify(evidence), reportedAt, reportMatch[1], org, actor.id, sessionId, claimId, reportedAt),
