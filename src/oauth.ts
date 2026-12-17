@@ -21,7 +21,7 @@ export async function handleOAuth(request:Request, env:Env):Promise<Response|nul
   if(!redirects.length || redirects.length!==data.redirect_uris?.length) return json({error:"invalid_client_metadata"},400);
   const clientId="dca_client_"+random(18);
   await env.DB.prepare("INSERT INTO oauth_clients(client_id,client_name,redirect_uris_json) VALUES(?,?,?)").bind(clientId,typeof data.client_name==="string"?data.client_name.slice(0,120):"MCP client",JSON.stringify(redirects)).run();
-  return json({client_id:clientId,client_name:typeof data.client_name==="string"?data.client_name:"MCP client",redirect_uris:redirects,token_endpoint_auth_method:"none"});
+  return json({client_id:clientId,client_name:typeof data.client_name==="string"?data.client_name:"MCP client",redirect_uris:redirects,token_endpoint_auth_method:"none"}, 201);
  }
  if(path==="/authorize" && request.method==="GET") {
   const p=url.searchParams, clientId=p.get("client_id")||"", redirect=p.get("redirect_uri")||"", state=p.get("state")||"", challenge=p.get("code_challenge")||"", method=p.get("code_challenge_method")||"", resource=p.get("resource")||origin+"/mcp";
@@ -32,7 +32,7 @@ export async function handleOAuth(request:Request, env:Env):Promise<Response|nul
  }
  if(path==="/authorize" && request.method==="POST") {
   const f=await request.formData(), get=(k:string)=>String(f.get(k)||"");
-  const clientId=get("client_id"),redirect=get("redirect_uri"),state=get("state"),challenge=get("code_challenge"),resource=get("resource"),token=get("agent_token");
+  const clientId=get("client_id"),redirect=get("redirect_uri"),state=get("state"),challenge=get("code_challenge"),resource=get("resource"),token=get("agent_token").trim();
   const client=await env.DB.prepare("SELECT redirect_uris_json FROM oauth_clients WHERE client_id=?").bind(clientId).first<{redirect_uris_json:string}>();
   if(!client || !JSON.parse(client.redirect_uris_json).includes(redirect) || !allowedRedirect(redirect) || resource!==origin+"/mcp") return json({error:"invalid_request"},400);
   const agent=await env.DB.prepare("SELECT id FROM agents WHERE token_hash=? AND status!='revoked'").bind(await hash(token)).first<{id:string}>();
@@ -42,12 +42,22 @@ export async function handleOAuth(request:Request, env:Env):Promise<Response|nul
   return Response.redirect(redirect+(redirect.includes("?")?"&":"?")+"code="+encodeURIComponent(code)+"&state="+encodeURIComponent(state),302);
  }
  if(path==="/token" && request.method==="POST") {
-  const f=await request.formData(),grant=String(f.get("grant_type")||"");
+  let getParam: (k: string) => string;
+  const ct = request.headers.get("content-type") || "";
+  if (ct.includes("application/json")) {
+   const j = await request.json().catch(() => ({})) as Record<string, unknown>;
+   getParam = (k) => (typeof j[k] === "string" ? j[k] as string : "");
+  } else {
+   const f = await request.formData();
+   getParam = (k) => String(f.get(k) || "");
+  }
+  const grant = getParam("grant_type");
   if(grant!=="authorization_code") return json({error:"unsupported_grant_type"},400);
-  const code=String(f.get("code")||""),clientId=String(f.get("client_id")||""),redirect=String(f.get("redirect_uri")||""),verifier=String(f.get("code_verifier")||""),resource=String(f.get("resource")||"");
+  const code=getParam("code"),clientId=getParam("client_id"),redirect=getParam("redirect_uri"),verifier=getParam("code_verifier"),explicitResource=getParam("resource");
   if(!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) return json({error:"invalid_grant"},400);
   const digest=await crypto.subtle.digest("SHA-256",enc(verifier)),challenge=b64url(new Uint8Array(digest));
   const row=await env.DB.prepare("SELECT agent_id,redirect_uri,code_challenge,resource,expires_at,used_at FROM oauth_authorization_codes WHERE code_hash=? AND client_id=?").bind(await hash(code),clientId).first<{agent_id:string;redirect_uri:string;code_challenge:string;resource:string;expires_at:string;used_at:string|null}>();
+  const resource = explicitResource || row?.resource || "";
   if(!row||row.used_at||row.expires_at<=new Date().toISOString()||row.redirect_uri!==redirect||row.code_challenge!==challenge||row.resource!==resource||resource!==origin+"/mcp") return json({error:"invalid_grant"},400);
   const consumed=await env.DB.prepare("UPDATE oauth_authorization_codes SET used_at=? WHERE code_hash=? AND used_at IS NULL").bind(new Date().toISOString(),await hash(code)).run();
   if(!consumed.meta.changes) return json({error:"invalid_grant"},400);

@@ -7,14 +7,18 @@ type ApiCall = (method: string, path: string, payload?: Json) => Promise<Respons
 
 function createServer(apiCall: ApiCall): McpServer {
   const server = new McpServer({ name: "DevCollab AI", version: "0.2.0" });
-  const registerTool = (name: string, config: any, handler: any) =>
+  const registerTool = <T extends Record<string, z.ZodTypeAny>>(
+    name: string,
+    config: { description?: string; inputSchema?: T; _meta?: Record<string, unknown> },
+    handler: (args: { [K in keyof T]: z.infer<T[K]> }) => Promise<any>
+  ) =>
     server.registerTool(name, {
       ...config,
       _meta: {
         ...(config._meta ?? {}),
         securitySchemes: [{ type: "oauth2", scopes: ["devcollab"] }]
       }
-    }, handler);
+    } as any, handler as any);
 
   async function call(method: string, path: string, payload?: Json) {
     const response = await apiCall(method, path, payload);
