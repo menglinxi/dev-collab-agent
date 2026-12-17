@@ -117,8 +117,14 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: form.toString(),
     });
-    expect(authPost.status).toBe(302);
-    const loc = new URL(authPost.headers.get("location")!);
+    expect(authPost.status).toBe(200);
+    const successPage = await authPost.text();
+    expect(successPage).toContain("Authorization successful");
+    expect(successPage).toContain("Return to ChatGPT now");
+    expect(successPage).toContain("meta http-equiv=" + '"refresh"');
+    const callbackMatch = successPage.match(/href="(https:\\/\\/chatgpt\\.com[^"]*code=[^"]+)"/);
+    expect(callbackMatch).toBeTruthy();
+    const loc = new URL(callbackMatch![1].replace(/&amp;/g, "&"));
     const code = loc.searchParams.get("code")!;
     expect(code).toBeTruthy();
 
