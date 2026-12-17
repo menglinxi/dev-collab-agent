@@ -30,6 +30,7 @@ Available Controller tools:
 | `devcollab_controller_list_tasks` | Read only tasks created by this Controller Session. |
 | `devcollab_controller_send_message` | Send a session-scoped message to an executor Agent. |
 | `devcollab_controller_list_messages` | Read only messages sent by or delivered to this Controller Session. |
+| `devcollab_reply_to_controller` | Executor-only: reply to the exact Controller Session that originated the claimed task. |
 | `devcollab_close_controller_session` | Close the capability and deny future access. |
 
 ## Codex / executor Agent setup
@@ -40,7 +41,7 @@ Available Controller tools:
 4. Call `devcollab_create_session` for the executor runtime, then `devcollab_list_tasks` / `devcollab_claim_task` to claim work.
 5. Keep the returned `session_id` and `claim_id` for task status, lease renewal, and report calls. Closed executor sessions are fenced from further writes.
 6. Submit the result with `devcollab_report_task`. When the task has an active `origin_controller_session_id`, the Worker atomically updates the task and inserts a message addressed only to that Controller Session.
-7. The originating ChatGPT conversation reads its result using `devcollab_controller_list_messages` and task state using `devcollab_controller_list_tasks`.
+7. The originating ChatGPT conversation reads its result using `devcollab_controller_list_messages`; Codex can reply on the task thread with `devcollab_reply_to_controller`; task state using `devcollab_controller_list_tasks`.
 
 ## Data and authorization rules
 
@@ -56,7 +57,7 @@ Available Controller tools:
 ## Staging acceptance checklist for Codex
 
 - `GET /health/ready` includes `controller_sessions: ok` after migration `0009_controller_sessions.sql` is applied.
-- MCP `tools/list` includes the six `devcollab_*controller*` tools.
+- MCP `tools/list` includes the seven `devcollab_*controller*` tools.
 - Two Controller Sessions created under the same Controller OAuth grant have different IDs and different one-time capabilities.
 - A task created in Session A has `origin_controller_session_id=A` and never appears in Session B's controller task list.
 - Codex claims and reports Session A's task; the report arrives in Session A's controller inbox, not Session B's.
