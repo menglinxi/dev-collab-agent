@@ -297,6 +297,16 @@ function createServer(apiCall: ApiCall): McpServer {
   }, async ({ task_id, ...payload }) =>
     call("POST", "/v1/tasks/" + encodeURIComponent(task_id) + "/reply-to-controller", payload as Json));
 
+  registerTool("devcollab_create_enrollment_invite", {
+    description: "Create a short-lived, single-use generic Agent enrollment invite for any MCP client (Codex, Antigravity, Claude Code, Cursor, etc.). Returns an enrollment URL/code; the user redeems it at /enroll to receive one standard dca_ Agent Token once.",
+    inputSchema: {
+      project_id: z.string().min(1).max(80).optional(),
+      project_role: z.enum(["contributor", "reviewer", "reader", "maintainer"]).optional(),
+      default_agent_name: z.string().min(1).max(80).optional(),
+      ttl_seconds: z.number().int().min(60).max(3600).optional()
+    }
+  }, async (args) => call("POST", "/v1/enrollment-invites", args as Json));
+
   return server;
 }
 

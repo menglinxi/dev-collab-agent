@@ -59,6 +59,7 @@ describe("ChatGPT Controller ↔ external Agent pairing", () => {
       "0007_oauth_lifecycle.sql",
       "0008_agent_controller_links.sql",
       "0009_controller_sessions.sql",
+      "0010_agent_enrollments.sql",
     ]) {
       sqlite.exec(readFileSync(resolve("migrations", file), "utf8"));
     }

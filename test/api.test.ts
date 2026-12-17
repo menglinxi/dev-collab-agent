@@ -61,7 +61,7 @@ function createD1FromSqlite(db: DatabaseSync): D1Database {
 
 function createTestContext() {
   const sqlite = new DatabaseSync(":memory:");
-  for (const file of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql", "0007_oauth_lifecycle.sql", "0008_agent_controller_links.sql", "0009_controller_sessions.sql"]) {
+  for (const file of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql", "0007_oauth_lifecycle.sql", "0008_agent_controller_links.sql", "0009_controller_sessions.sql", "0010_agent_enrollments.sql"]) {
     sqlite.exec(readFileSync(resolve("migrations", file), "utf8"));
   }
   const env: Env = {

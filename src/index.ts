@@ -3,6 +3,7 @@ import { createAgentMcpHandler } from "./mcp";
 import { handleAdminDashboard } from "./admin-dashboard";
 import { authenticateOAuthToken, handleOAuth } from "./oauth";
 import { handleControllerLinkRequest } from "./controller-links";
+import { handleEnrollmentInviteRequest, handlePublicEnrollmentRequest } from "./enrollment";
 import { canManageProject, clampLeaseSeconds, isGitCommitSha, isGitHubCommitUrl } from "./domain";
 export interface Env {
   DB: D1Database;
@@ -10,7 +11,7 @@ export interface Env {
   ENVIRONMENT: string;
 }
 
-type Actor = {
+export type Actor = {
   id: string;
   organization_id: string;
   name: string;
@@ -128,11 +129,15 @@ async function handle(request: Request, env: Env): Promise<Response> {
       await env.DB.prepare("SELECT COUNT(*) AS count FROM oauth_refresh_tokens").first();
       await env.DB.prepare("SELECT COUNT(*) AS count FROM agent_controller_links").first();
       await env.DB.prepare("SELECT COUNT(*) AS count FROM controller_sessions").first();
-      return json({ ok: true, ready: true, checks: { worker: "ok", d1: "ok", oauth_schema: "ok", controller_links: "ok", controller_sessions: "ok" }, environment: env.ENVIRONMENT ?? "unknown" });
+      await env.DB.prepare("SELECT COUNT(*) AS count FROM agent_enrollment_invites").first();
+      return json({ ok: true, ready: true, checks: { worker: "ok", d1: "ok", oauth_schema: "ok", controller_links: "ok", controller_sessions: "ok", enrollment_invites: "ok" }, environment: env.ENVIRONMENT ?? "unknown" });
     } catch {
-      return json({ ok: false, ready: false, checks: { worker: "ok", d1: "error_or_migration_pending", oauth_schema: "error_or_migration_pending", controller_links: "error_or_migration_pending", controller_sessions: "error_or_migration_pending" } }, 503);
+      return json({ ok: false, ready: false, checks: { worker: "ok", d1: "error_or_migration_pending", oauth_schema: "error_or_migration_pending", controller_links: "error_or_migration_pending", controller_sessions: "error_or_migration_pending", enrollment_invites: "error_or_migration_pending" } }, 503);
     }
   }
+
+  const publicEnrollmentResponse = await handlePublicEnrollmentRequest(request, env);
+  if (publicEnrollmentResponse) return publicEnrollmentResponse;
 
   // Bootstrap operations are only available with a separately configured secret.
   if (request.headers.get("authorization") === `Bearer ${env.BOOTSTRAP_ADMIN_TOKEN}`) {
@@ -173,6 +178,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (!actor) return json({ error: "UNAUTHORIZED" }, 401);
   const controllerLinkResponse = await handleControllerLinkRequest(request, env, actor);
   if (controllerLinkResponse) return controllerLinkResponse;
+  const enrollmentInviteResponse = await handleEnrollmentInviteRequest(request, env, actor);
+  if (enrollmentInviteResponse) return enrollmentInviteResponse;
   const org = actor.organization_id;
   if (request.method === "GET" && url.pathname === "/v1/connection/health") {
     const currentNow = now();
