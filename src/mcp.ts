@@ -286,6 +286,14 @@ function createServer(apiCall: ApiCall): McpServer {
   }, async ({ controller_session_id, ...payload }) =>
     call("POST", "/v1/controller-sessions/" + encodeURIComponent(controller_session_id) + "/close", payload as Json));
 
+  registerTool("devcollab_create_agent_enrollment_invite", {
+    description: "Create a short-lived, single-use enrollment link for a standard DevCollab Agent. Requires an OAuth Controller who is owner or maintainer of the project. The invite creates one Agent with contributor access only; the one-time Agent Token is shown to the user on the HTTPS enrollment page, never returned to this tool.",
+    inputSchema: {
+      project_id: z.string().min(1).max(80),
+      expires_in_minutes: z.number().int().min(5).max(60).optional()
+    }
+  }, async (args) => call("POST", "/v1/agent-enrollment-invites", args as Json));
+
   registerTool("devcollab_reply_to_controller", {
     description: "Reply to the exact Controller Session that originated this task. Requires the current task claim and active executor session; the server derives the destination from tasks.origin_controller_session_id so an executor cannot select another conversation.",
     inputSchema: {
