@@ -66,15 +66,17 @@ export async function handleOAuth(request:Request, env:Env):Promise<Response|nul
   const f=await request.formData(), get=(k:string)=>String(f.get(k)||"");
   const clientId=get("client_id"),redirect=get("redirect_uri"),state=get("state"),challenge=get("code_challenge"),resource=get("resource"),scope=get("scope")||"devcollab",token=get("agent_token").trim();
   const client=await env.DB.prepare("SELECT redirect_uris_json FROM oauth_clients WHERE client_id=?").bind(clientId).first<{redirect_uris_json:string}>();
-  if(!client || !JSON.parse(client.redirect_uris_json).includes(redirect) || !allowedRedirect(redirect) || resource!==origin+"/mcp") return json({error:"invalid_request"},400);
+  if(!client || !JSON.parse(client.redirect_uris_json).includes(redirect) || !allowedRedirect(redirect) || !state || !/^[A-Za-z0-9_-]{43,128}$/.test(challenge) || !scope.split(" ").includes("devcollab") || scope.split(" ").some(s=>!["devcollab","offline_access"].includes(s)) || resource!==origin+"/mcp") return json({error:"invalid_request"},400);
   const agent=await env.DB.prepare("SELECT id FROM agents WHERE token_hash=? AND status!='revoked'").bind(await hash(token)).first<{id:string}>();
   const hidden=(k:string,v:string)=>`<input type="hidden" name="${k}" value="${esc(v)}">`;
   const retryForm=(message:string)=>html(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>DevCollab authorization</title><main style="font:16px system-ui;max-width:520px;margin:10vh auto;padding:28px;color:#172033"><h1 style="color:#b42318">Authorization not completed</h1><p>${esc(message)}</p><p>Check that you entered the dedicated DevCollab Agent Token and that it has not been revoked.</p><form method="post" action="/authorize">${hidden("client_id",clientId)}${hidden("redirect_uri",redirect)}${hidden("state",state)}${hidden("code_challenge",challenge)}${hidden("resource",resource)}${hidden("scope",scope)}<label>DevCollab Agent Token<br><input name="agent_token" type="password" autocomplete="off" required style="box-sizing:border-box;width:100%;padding:12px;margin:8px 0"></label><button style="padding:12px 20px">Try again</button></form></main></html>`);
   if(!agent) return retryForm("The token is invalid or revoked. No authorization was granted.");
   const code=random(32),expires=new Date(Date.now()+300000).toISOString();
   await env.DB.prepare("INSERT INTO oauth_authorization_codes(code_hash,client_id,agent_id,redirect_uri,code_challenge,resource,expires_at,scope) VALUES(?,?,?,?,?,?,?,?)").bind(await hash(code),clientId,agent.id,redirect,challenge,resource,expires,scope).run();
-  const callback=redirect+(redirect.includes("?")?"&":"?")+"code="+encodeURIComponent(code)+"&state="+encodeURIComponent(state);
-  return html(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta http-equiv="refresh" content="2;url=${esc(callback)}"><title>DevCollab connected</title></head><body><main style="font:16px system-ui;max-width:520px;margin:12vh auto;padding:28px;text-align:center;color:#172033"><div style="font-size:52px;color:#16803c">✓</div><h1 style="color:#16803c">Authorization successful</h1><p>Your DevCollab Agent Token was verified. DevCollab has approved this connection.</p><p>You will be returned to your client automatically in a moment.</p><p><a href="${esc(callback)}" style="display:inline-block;background:#1677ff;color:white;text-decoration:none;padding:12px 22px;border-radius:8px">Return to ChatGPT now</a></p><p style="font-size:13px;color:#667085">If you are not redirected, use the button above. You may close this page after returning to your client.</p></main></body></html>`);
+  const callbackUrl=new URL(redirect);
+  callbackUrl.searchParams.set("code",code);
+  callbackUrl.searchParams.set("state",state);
+  return new Response(null,{status:302,headers:{location:callbackUrl.toString(),"cache-control":"no-store","referrer-policy":"no-referrer"}});
  }
  if(path==="/token" && request.method==="POST") {
   let getParam: (k: string) => string;

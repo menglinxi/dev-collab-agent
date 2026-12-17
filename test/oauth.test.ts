@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, expect, it } from "vitest";
@@ -142,14 +143,12 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: form.toString(),
     });
-    expect(authPost.status).toBe(200);
-    const successPage = await authPost.text();
-    expect(successPage).toContain("Authorization successful");
-    expect(successPage).toContain("Return to ChatGPT now");
-    expect(successPage).toContain("meta http-equiv=" + '"refresh"');
-    const callbackMatch = successPage.match(/href="(https:\/\/chatgpt\.com[^"]*code=[^"]+)"/);
-    expect(callbackMatch).toBeTruthy();
-    const loc = new URL(callbackMatch![1].replace(/&amp;/g, "&"));
+    expect(authPost.status).toBe(302);
+    const location = authPost.headers.get("location");
+    expect(location).toBeTruthy();
+    const loc = new URL(location!);
+    expect(loc.origin + loc.pathname).toBe(redirectUri);
+    expect(loc.searchParams.get("state")).toBe("st123");
     const code = loc.searchParams.get("code")!;
     expect(code).toBeTruthy();
 
@@ -337,12 +336,11 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
           agent_token: agent.token,
         }).toString(),
       });
-      const postHtml = await authPost.text();
-      expect(postHtml).toContain("DevCollab Agent Token");
-      expect(postHtml).not.toContain("ChatGPT Agent Token");
-      const codeMatch = postHtml.match(/code=([^&"]+)/);
-      expect(codeMatch).toBeTruthy();
-      const code = decodeURIComponent(codeMatch![1]);
+      expect(authPost.status).toBe(302);
+      const loc = new URL(authPost.headers.get("location")!);
+      expect(loc.searchParams.get("state")).toBe(`st_${clientName}`);
+      const code = loc.searchParams.get("code")!;
+      expect(code).toBeTruthy();
 
       const tokRes = await call("/token", {
         method: "POST",
@@ -471,7 +469,8 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
         agent_token: agentB.token,
       }).toString(),
     });
-    const codeB = decodeURIComponent((await authBPost.text()).match(/code=([^&"]+)/)![1]);
+    expect(authBPost.status).toBe(302);
+    const codeB = new URL(authBPost.headers.get("location")!).searchParams.get("code")!;
     const tokB = await (await call("/token", {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -628,7 +627,8 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
           agent_token: targetAgentToken,
         }).toString(),
       });
-      const authCode = decodeURIComponent((await post.text()).match(/code=([^&"]+)/)![1]);
+      expect(post.status).toBe(302);
+      const authCode = new URL(post.headers.get("location")!).searchParams.get("code")!;
       return (await call("/token", {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -703,5 +703,138 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 14, method: "tools/list" }),
     });
     expect(chatgptAfterAgentRevoke.status).toBe(401);
+  });
+
+  it("delivers authorization code via 302 Location to live 127.0.0.1, localhost, and [::1] loopback callback listeners", async () => {
+    const sqlite = new DatabaseSync(":memory:");
+    for (const f of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql", "0007_oauth_lifecycle.sql"]) {
+      sqlite.exec(readFileSync(resolve("migrations", f), "utf8"));
+    }
+    const env = { DB: createD1(sqlite), BOOTSTRAP_ADMIN_TOKEN: "boot-secret", ENVIRONMENT: "test" } as Env;
+    const call = (path: string, init?: RequestInit) => worker.fetch(new Request(`https://devcol.test${path}`, init), env, {} as ExecutionContext);
+
+    const org = await (await call("/v1/organizations", {
+      method: "POST",
+      headers: { authorization: "Bearer boot-secret", "content-type": "application/json" },
+      body: JSON.stringify({ name: "Loopback Org", slug: "loopback-org" }),
+    })).json() as any;
+    const agent = await (await call("/v1/agents", {
+      method: "POST",
+      headers: { authorization: "Bearer boot-secret", "content-type": "application/json" },
+      body: JSON.stringify({ organization_id: org.id, name: "LoopbackAgent", kind: "external" }),
+    })).json() as any;
+
+    for (const host of ["127.0.0.1", "localhost", "::1"] as const) {
+      let received: { code: string | null; state: string | null; existing: string | null } | null = null;
+      const server = createServer((req, res) => {
+        const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+        received = {
+          code: reqUrl.searchParams.get("code"),
+          state: reqUrl.searchParams.get("state"),
+          existing: reqUrl.searchParams.get("existing"),
+        };
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("ok");
+      });
+      await new Promise<void>((resolveListen) => server.listen(0, host, () => resolveListen()));
+      const addr = server.address() as { port: number };
+      const hostUri = host === "::1" ? "[::1]" : host;
+      const redirectUri = `http://${hostUri}:${addr.port}/callback?existing=1`;
+
+      try {
+        const dcrRes = await call("/register", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ client_name: `Client-${host}`, redirect_uris: [redirectUri], token_endpoint_auth_method: "none" }),
+        });
+        expect(dcrRes.status).toBe(201);
+        const client = await dcrRes.json() as any;
+
+        const verifier = `loopback_${host.replace(/[^a-z0-9]/gi, "")}_verifier_`.padEnd(48, "k");
+        const challenge = createHash("sha256").update(verifier).digest("base64url");
+        const state = `state_${host}_123`;
+
+        const authPost = await call("/authorize", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            client_id: client.client_id,
+            redirect_uri: redirectUri,
+            state,
+            code_challenge: challenge,
+            resource: "https://devcol.test/mcp",
+            agent_token: agent.token,
+          }).toString(),
+        });
+        expect(authPost.status).toBe(302);
+        const location = authPost.headers.get("location");
+        expect(location).toBeTruthy();
+
+        // Simulate user-agent following 302 Location to the live loopback listener
+        const cbRes = await fetch(location!);
+        expect(cbRes.status).toBe(200);
+        expect(received).toBeTruthy();
+        expect(received!.existing).toBe("1");
+        expect(received!.state).toBe(state);
+        expect(received!.code).toBeTruthy();
+
+        // Negative checks before consuming code: wrong redirect_uri, wrong client_id, wrong verifier
+        const wrongRedirect = await call("/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ grant_type: "authorization_code", code: received!.code!, client_id: client.client_id, redirect_uri: `http://${hostUri}:${addr.port}/other`, code_verifier: verifier }).toString(),
+        });
+        expect(wrongRedirect.status).toBe(400);
+
+        const wrongClient = await call("/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ grant_type: "authorization_code", code: received!.code!, client_id: "dca_client_wrong", redirect_uri: redirectUri, code_verifier: verifier }).toString(),
+        });
+        expect(wrongClient.status).toBe(400);
+
+        const wrongVerifier = await call("/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ grant_type: "authorization_code", code: received!.code!, client_id: client.client_id, redirect_uri: redirectUri, code_verifier: "bad_".padEnd(48, "x") }).toString(),
+        });
+        expect(wrongVerifier.status).toBe(400);
+
+        // Valid token exchange
+        const tokRes = await call("/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ grant_type: "authorization_code", code: received!.code!, client_id: client.client_id, redirect_uri: redirectUri, code_verifier: verifier }).toString(),
+        });
+        expect(tokRes.status).toBe(200);
+        const tok = await tokRes.json() as any;
+        expect(tok.access_token).toBeTruthy();
+
+        // Replay must fail
+        const replayRes = await call("/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ grant_type: "authorization_code", code: received!.code!, client_id: client.client_id, redirect_uri: redirectUri, code_verifier: verifier }).toString(),
+        });
+        expect(replayRes.status).toBe(400);
+
+        // Missing/empty state on POST /authorize must fail
+        const badStateAuth = await call("/authorize", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            client_id: client.client_id,
+            redirect_uri: redirectUri,
+            state: "",
+            code_challenge: challenge,
+            resource: "https://devcol.test/mcp",
+            agent_token: agent.token,
+          }).toString(),
+        });
+        expect(badStateAuth.status).toBe(400);
+      } finally {
+        await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+      }
+    }
   });
 });
