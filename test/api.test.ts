@@ -137,6 +137,7 @@ describe("P006 V1.0 API integration tests", () => {
     const claimableForReader = await api("POST", `/v1/projects/${projectId}/tasks`, gpt.data.token, {
       task_key: "T-READER-CLAIM",
       title: "Reader must not claim tasks",
+      assigned_agent_id: reader.data.id,
     });
     expect(claimableForReader.status).toBe(201);
     const readerClaim = await api("POST", "/v1/tasks/claim", reader.data.token, {
