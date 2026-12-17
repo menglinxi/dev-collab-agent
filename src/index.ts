@@ -36,7 +36,7 @@ async function authenticate(request: Request, env: Env): Promise<Actor | null> {
   const hash = await sha256(value);
   let row = await env.DB.prepare("SELECT id, organization_id, name FROM agents WHERE token_hash = ? AND status != 'revoked'").bind(hash).first<Actor>();
   if (!row) {
-    const oauth = await authenticateOAuthToken(value, env, new URL(request.url).origin + "/mcp");
+    const oauth = await authenticateOAuthToken(value, env, (request.headers.get("x-devcollab-resource-origin") || new URL(request.url).origin) + "/mcp");
     if (oauth) row = await env.DB.prepare("SELECT id, organization_id, name FROM agents WHERE id=? AND status!='revoked'").bind(oauth.id).first<Actor>();
   }
   if (!row) return null;
@@ -456,7 +456,7 @@ export default {
             "www-authenticate": 'Bearer resource_metadata="' + new URL(request.url).origin + '/.well-known/oauth-protected-resource", scope="devcollab"' }
         });
         const mcpHandler = createAgentMcpHandler(async (method, path, payload) => {
-          const headers = new Headers({ authorization: "Bearer " + token });
+          const headers = new Headers({ authorization: "Bearer " + token, "x-devcollab-resource-origin": new URL(request.url).origin });
           if (payload) headers.set("content-type", "application/json");
           const internalRequest = new Request("https://devcollab.internal" + path, {
             method, headers, body: payload ? JSON.stringify(payload) : undefined
