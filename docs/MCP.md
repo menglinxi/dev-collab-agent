@@ -52,6 +52,15 @@ Configure your MCP client with the deployed Staging endpoint and a dedicated Age
 
 The placeholder host and token must be replaced with values from the approved Staging environment. Never commit real credentials.
 
+## Session messaging contract
+
+- Send with `devcollab_send_message` using the project ID, body, and caller's active `session_id`.
+- Set `recipient_agent_id` for an Agent-to-Agent direct message. If `recipient_session_id` is also supplied, it must belong to that Agent and delivery is limited to that session.
+- Omit recipient fields for a project broadcast; every active project member session can read it.
+- The sender can read its own messages in the originating session. The intended recipient can read direct messages from any sender session.
+- Read with `devcollab_list_messages` using the reader's own active session ID. Results are oldest-first, up to 100 matching messages.
+- Delivery is pull-based: Agents poll their inbox during normal work. A new message does not interrupt a model turn already in progress.
+
 ## Security and rollout boundaries
 
 - The endpoint is protected by Agent bearer credentials; invalid or revoked tokens receive HTTP 401.
