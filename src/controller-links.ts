@@ -185,7 +185,7 @@ export async function handleControllerLinkRequest(
       return json({ error: "CONTROLLER_OAUTH_GRANT_INACTIVE" }, 403);
     }
 
-    const result = await env.DB.prepare(
+    const linked = await env.DB.prepare(
       `UPDATE agent_controller_links
           SET controller_agent_id = ?,
               status = 'active',
@@ -209,7 +209,8 @@ export async function handleControllerLinkRequest(
              WHERE controller.id = ?
                AND controller.organization_id = ?
                AND controller.status != 'revoked'
-          )`
+          )
+        RETURNING external_agent_id`
     ).bind(
       actor.id,
       timestamp,
@@ -220,17 +221,13 @@ export async function handleControllerLinkRequest(
       actor.organization_id,
       actor.id,
       actor.organization_id,
-    ).run();
+    ).first<{ external_agent_id: string }>();
 
-    if (!result.meta.changes) {
+    if (!linked) {
       return json({ error: "PAIRING_CODE_INVALID_EXPIRED_USED_OR_FORBIDDEN" }, 409);
     }
 
-    const linked = await env.DB.prepare(
-      "SELECT external_agent_id FROM agent_controller_links WHERE controller_agent_id = ? AND linked_at = ? AND status = 'active' ORDER BY linked_at DESC LIMIT 1"
-    ).bind(actor.id, timestamp).first<{ external_agent_id: string }>();
-
-    const externalAgentId = linked?.external_agent_id ?? "unknown";
+    const externalAgentId = linked.external_agent_id;
     await writeAudit(env, actor, "controller_link.approved", externalAgentId, { controller_agent_id: actor.id });
     return json({
       status: "connected",
