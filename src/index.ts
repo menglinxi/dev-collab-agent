@@ -1,3 +1,4 @@
+import { connectHubResponse } from "./connect-hub";
 import { createAgentMcpHandler } from "./mcp";
 import { handleAdminDashboard } from "./admin-dashboard";
 import { authenticateOAuthToken, handleOAuth } from "./oauth";
@@ -57,6 +58,7 @@ async function requireActiveSession(env: Env, actor: Actor, projectId: string, s
 
 async function handle(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
+  if (request.method === "GET" && url.pathname === "/") return connectHubResponse();
   if (request.method === "GET" && url.pathname === "/health") return json({ ok: true, service: "dev-collab-agent", environment: env.ENVIRONMENT ?? "unknown" });
   if (request.method === "GET" && url.pathname === "/health/ready") {
     try {
