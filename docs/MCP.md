@@ -104,3 +104,23 @@ Apply migration `0006_oauth21.sql` to Staging before deploying this Worker revis
 - Revoking the underlying Agent disables OAuth authentication because every MCP request re-checks the Agent status.
 - Anonymous access is not enabled.
 - The authorization server currently issues one-hour access tokens; reconnect/re-authorize after expiry.
+
+
+## OAuth lifecycle, CIMD, and connection health
+
+The ChatGPT OAuth integration supports both Dynamic Client Registration (DCR) and Client ID Metadata Documents (CIMD). DCR remains available for existing clients. CIMD is advertised through `client_id_metadata_document_supported: true`; metadata URLs are restricted to HTTPS OpenAI/ChatGPT-owned domains, redirects are not followed, and the metadata response is size-limited. Redirect URIs remain restricted to HTTPS ChatGPT domains.
+
+### Token lifecycle
+- Authorization Code + PKCE S256 issues a 1-hour access token and a 30-day refresh token.
+- Refresh requests use `grant_type=refresh_token`. Every successful refresh rotates the refresh token; the prior token is marked used.
+- Reuse of a rotated refresh token is treated as compromise: the entire refresh-token family and its associated access tokens are revoked.
+- `POST /revoke` accepts RFC 7009-style `token` form or JSON input. Revoking a refresh token revokes its family; revoking an access token revokes that token.
+- Tokens are stored as SHA-256 hashes. Agent revocation continues to invalidate both legacy Agent-token and OAuth access.
+
+### Health endpoints
+- `GET /health/ready`: checks Worker, D1 connectivity, and presence of OAuth lifecycle tables; returns 503 when a required migration is missing.
+- `GET /v1/connection/health`: authenticated Agent-scoped report of active sessions and OAuth access/refresh token counts and next expiry. It never returns token values.
+- The connection-health endpoint reflects the authenticated Agent only; it is not an organization-wide admin dashboard.
+
+### Staging migration
+Apply `migrations/0007_oauth_lifecycle.sql` to Staging D1 before deploying this revision. This migration adds refresh-token family storage and the access-token family index. Do not apply it to Production without separate approval.

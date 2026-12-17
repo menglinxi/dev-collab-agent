@@ -57,6 +57,16 @@ async function requireActiveSession(env: Env, actor: Actor, projectId: string, s
 async function handle(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/health") return json({ ok: true, service: "dev-collab-agent", environment: env.ENVIRONMENT ?? "unknown" });
+  if (request.method === "GET" && url.pathname === "/health/ready") {
+    try {
+      await env.DB.prepare("SELECT 1").first();
+      await env.DB.prepare("SELECT COUNT(*) AS count FROM oauth_access_tokens").first();
+      await env.DB.prepare("SELECT COUNT(*) AS count FROM oauth_refresh_tokens").first();
+      return json({ ok: true, ready: true, checks: { worker: "ok", d1: "ok", oauth_schema: "ok" }, environment: env.ENVIRONMENT ?? "unknown" });
+    } catch {
+      return json({ ok: false, ready: false, checks: { worker: "ok", d1: "error_or_migration_pending", oauth_schema: "error_or_migration_pending" } }, 503);
+    }
+  }
 
   // Bootstrap operations are only available with a separately configured secret.
   if (request.headers.get("authorization") === `Bearer ${env.BOOTSTRAP_ADMIN_TOKEN}`) {
@@ -96,6 +106,12 @@ async function handle(request: Request, env: Env): Promise<Response> {
   const actor = await authenticate(request, env);
   if (!actor) return json({ error: "UNAUTHORIZED" }, 401);
   const org = actor.organization_id;
+  if (request.method === "GET" && url.pathname === "/v1/connection/health") {
+    const sessions = await env.DB.prepare("SELECT COUNT(*) AS count FROM agent_sessions WHERE agent_id=? AND status='active'").bind(actor.id).first<{count:number}>();
+    const access = await env.DB.prepare("SELECT COUNT(*) AS count, MIN(expires_at) AS next_expiry FROM oauth_access_tokens WHERE agent_id=? AND revoked_at IS NULL AND expires_at>?").bind(actor.id, now()).first<{count:number;next_expiry:string|null}>();
+    const refresh = await env.DB.prepare("SELECT COUNT(*) AS count, MIN(expires_at) AS next_expiry FROM oauth_refresh_tokens WHERE agent_id=? AND revoked_at IS NULL AND used_at IS NULL AND expires_at>?").bind(actor.id, now()).first<{count:number;next_expiry:string|null}>();
+    return json({ ok: true, agent: { id: actor.id, status: "online" }, sessions: { active: sessions?.count ?? 0 }, oauth: { active_access_tokens: access?.count ?? 0, next_access_expiry: access?.next_expiry ?? null, active_refresh_tokens: refresh?.count ?? 0, next_refresh_expiry: refresh?.next_expiry ?? null }, checked_at: now() });
+  }
 
   if (request.method === "POST" && url.pathname === "/v1/sessions") {
     const data = await body(request);
