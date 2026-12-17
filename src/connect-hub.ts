@@ -306,10 +306,10 @@ const data={
     title:"Antigravity",
     authBadge:"专用 Antigravity Agent Token",
     groupBadge:"本地宿主客户端",
-    desc:"Antigravity 通过全局 mcp_config.json 连接 Staging，并使用独立签发的 Antigravity Agent Token 与多会话隔离。",
+    desc:"Antigravity 通过全局 mcp_config.json 连接 DevCollab，并使用独立签发的 Antigravity Agent Token 与多会话隔离。",
     prereq:"已配置专用 Antigravity Agent Token（严禁与 ChatGPT Token 或 Bootstrap Admin Token 混用）。",
     steps:[
-      "确认 Antigravity MCP 配置中已注册 devcollab-staging，指向 https://devcollab.pavoflow.ai/mcp。",
+      "确认 Antigravity MCP 配置中已注册 devcollab，指向 https://devcollab.pavoflow.ai/mcp。",
       "在 headers 中通过安全本地配置提供 Authorization: Bearer <ANTIGRAVITY_AGENT_TOKEN>。",
       "每个新对话任务先调用 devcollab_create_session 生成独立 session_id，再领取/更新任务。"
     ],
@@ -321,7 +321,7 @@ const data={
       "若报 CLAIM_INVALID_OR_EXPIRED：任务租约已过期或已被其他会话接管，请重新领取或检查当前 session_id。",
       "若报 SESSION_INVALID_OR_INACTIVE：确认传入的 session_id 属于当前 Antigravity Agent 且处于 active 状态。"
     ],
-    config:"// mcp_config.json (局部示例，勿提交真实 Token)\n{\n  \"mcpServers\": {\n    \"devcollab-staging\": {\n      \"serverUrl\": \"https://devcollab.pavoflow.ai/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer <ANTIGRAVITY_AGENT_TOKEN>\"\n      }\n    }\n  }\n}",
+    config:"// mcp_config.json (局部示例，勿提交真实 Token)\n{\n  \"mcpServers\": {\n    \"devcollab\": {\n      \"serverUrl\": \"https://devcollab.pavoflow.ai/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer <ANTIGRAVITY_AGENT_TOKEN>\"\n      }\n    }\n  }\n}",
     prompt:"Connect Antigravity to https://devcollab.pavoflow.ai/mcp using its dedicated Antigravity Agent Token from secure local storage. Never use Bootstrap Admin Token or ChatGPT's token. Create a dedicated Session and verify tools/list and devcollab_list_projects."
   },
   generic:{
@@ -348,6 +348,7 @@ const data={
   }
 };
 let selected="chatgpt";
+function esc(s){return String(s??"").replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));}
 function render(){
   const d=data[selected];
   document.getElementById("client-auth-badge").textContent=d.authBadge;
@@ -355,9 +356,9 @@ function render(){
   document.getElementById("client-title").textContent=d.title;
   document.getElementById("client-desc").textContent=d.desc;
   document.getElementById("client-prereq").textContent=d.prereq;
-  document.getElementById("client-steps").innerHTML=d.steps.map(s=>"<li>"+s+"</li>").join("");
-  document.getElementById("client-verify").innerHTML=d.verify.map(s=>"<li>"+s+"</li>").join("");
-  document.getElementById("client-troubleshoot").innerHTML=d.troubleshoot.map(s=>"<li>"+s+"</li>").join("");
+  document.getElementById("client-steps").innerHTML=d.steps.map(s=>"<li>"+esc(s)+"</li>").join("");
+  document.getElementById("client-verify").innerHTML=d.verify.map(s=>"<li>"+esc(s)+"</li>").join("");
+  document.getElementById("client-troubleshoot").innerHTML=d.troubleshoot.map(s=>"<li>"+esc(s)+"</li>").join("");
   document.getElementById("config").textContent=d.config;
   document.getElementById("prompt").textContent=d.prompt;
   document.querySelectorAll("[data-client]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.client===selected)));
