@@ -203,6 +203,14 @@ describe("per-conversation Controller Session routing", () => {
     expect(report.status).toBe(200);
     expect(report.data.controller_delivery).toBe("queued");
 
+    const executorReply = await api("POST", "/v1/tasks/" + taskA.data.id + "/reply-to-controller", executor.data.token, {
+      session_id: executorSession.data.id,
+      claim_id: claim.data.task.claim_id,
+      body: "Codex asks the originating ChatGPT conversation to confirm the acceptance criteria.",
+    });
+    expect(executorReply.status).toBe(201);
+    expect(executorReply.data.recipient_controller_session_id).toBe(credentialsA.controller_session_id);
+
     const inboxA = await api("POST", "/v1/controller/messages/list", oauthAccess, {
       ...credentialsA, project_id: project.data.id,
     });
@@ -211,9 +219,10 @@ describe("per-conversation Controller Session routing", () => {
     });
     expect(inboxA.status).toBe(200);
     expect(inboxB.status).toBe(200);
-    expect(inboxA.data.messages).toHaveLength(1);
+    expect(inboxA.data.messages).toHaveLength(2);
     expect(inboxA.data.messages[0].recipient_controller_session_id).toBe(credentialsA.controller_session_id);
-    expect(inboxA.data.messages[0].body).toContain("typecheck and tests passed");
+    expect(inboxA.data.messages.some((message: { body: string }) => message.body.includes("typecheck and tests passed"))).toBe(true);
+    expect(inboxA.data.messages.some((message: { body: string }) => message.body.includes("Codex asks the originating"))).toBe(true);
     expect(inboxB.data.messages).toHaveLength(0);
 
     const controllerMessage = await api("POST", "/v1/controller/messages", oauthAccess, {
@@ -230,7 +239,7 @@ describe("per-conversation Controller Session routing", () => {
     const stillIsolatedA = await api("POST", "/v1/controller/messages/list", oauthAccess, {
       ...credentialsA, project_id: project.data.id,
     });
-    expect(stillIsolatedA.data.messages).toHaveLength(1);
+    expect(stillIsolatedA.data.messages).toHaveLength(2);
 
     // A closed capability immediately loses read access.
     const closed = await api("POST", "/v1/controller-sessions/" + credentialsA.controller_session_id + "/close", oauthAccess, credentialsA);
