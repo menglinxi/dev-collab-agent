@@ -76,7 +76,8 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
 
     const asMeta = await call("/.well-known/oauth-authorization-server");
     expect(asMeta.status).toBe(200);
-    const asMetaData = await asMeta.json() as any;\n    expect(asMetaData.code_challenge_methods_supported).toEqual(["S256"]);\n    expect(asMetaData.grant_types_supported).toContain("refresh_token");\n    expect(asMetaData.client_id_metadata_document_supported).toBe(true);
+    const asMetaData = await asMeta.json() as any;
+    expect(asMetaData.code_challenge_methods_supported).toEqual(["S256"]);\n    expect(asMetaData.grant_types_supported).toContain("refresh_token");\n    expect(asMetaData.client_id_metadata_document_supported).toBe(true);
 
     // 2. DCR: reject non-chatgpt redirect, accept chatgpt.com
     const badDcr = await call("/register", {
@@ -161,7 +162,8 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     });
     expect(tokRes.status).toBe(200);
     const tokData = await tokRes.json() as any;
-    expect(tokData.access_token).toBeTruthy();\n    expect(tokData.refresh_token).toBeTruthy();
+    expect(tokData.access_token).toBeTruthy();
+    expect(tokData.refresh_token).toBeTruthy();
 
     // Code replay rejected
     const replayRes = await call("/token", {
