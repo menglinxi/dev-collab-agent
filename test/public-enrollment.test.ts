@@ -132,6 +132,30 @@ describe("public self-enrollment", () => {
     expect(agent.token_hash).not.toContain(data.token);
     const audit = db.prepare("SELECT metadata_json FROM audit_events WHERE resource_id=?").get(data.agent_id) as any;
     expect(audit.metadata_json).not.toContain(data.token);
+
+    const mcpHeaders = { authorization: `Bearer ${data.token}`, accept: "application/json, text/event-stream" };
+    const toolsResponse = await worker.fetch(new Request("https://devcol.pavoflow.ai/mcp", {
+      method: "POST", headers: { ...mcpHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    }), env, {} as ExecutionContext);
+    expect(toolsResponse.status).toBe(200);
+    const toolsText = await toolsResponse.text();
+    const toolsData = JSON.parse(toolsText.split(/\\r?\\n/).find((line) => line.startsWith("data:"))!.slice(5).trim());
+    expect(toolsData.result.tools.some((tool: any) => tool.name === "devcollab_create_project")).toBe(true);
+
+    const projectResponse = await worker.fetch(new Request("https://devcol.pavoflow.ai/mcp", {
+      method: "POST", headers: { ...mcpHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: {
+        name: "devcollab_create_project",
+        arguments: { project_key: "SELF01", name: "My Independent Project" },
+      } }),
+    }), env, {} as ExecutionContext);
+    expect(projectResponse.status).toBe(200);
+    const projectText = await projectResponse.text();
+    const projectData = JSON.parse(projectText.split(/\\r?\\n/).find((line) => line.startsWith("data:"))!.slice(5).trim());
+    const createdProject = JSON.parse(projectData.result.content[0].text);
+    expect(createdProject.organization_id).toBe(data.organization_id);
+    expect(createdProject.name).toBe("My Independent Project");
   });
 
   it("fails closed for missing, invalid, replayed, wrong-action and wrong-hostname Turnstile results", async () => {
@@ -189,6 +213,22 @@ describe("public self-enrollment", () => {
     expect(counts.map((row) => row.successful_count).sort()).toEqual([1, 10]);
     const rows = db.prepare("SELECT ip_hash FROM public_enrollment_daily_quotas").all() as Array<{ip_hash:string}>;
     expect(rows.every((row) => !row.ip_hash.includes("203.0.113."))).toBe(true);
+  });
+
+
+  it("keeps concurrent successful issuance at or below ten for one IP", async () => {
+    const { db, env } = setup();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      success: true, hostname: "devcol.pavoflow.ai", action: "devcollab_enroll",
+    }), { status: 200 })));
+    const responses = await Promise.all(Array.from({ length: 16 }, (_, i) =>
+      enroll(env, "203.0.113.30", `parallel-${i}`, `ua-${i}`),
+    ));
+    expect(responses.filter((response) => response.status === 201)).toHaveLength(10);
+    expect(responses.filter((response) => response.status === 429)).toHaveLength(6);
+    const quota = db.prepare("SELECT successful_count FROM public_enrollment_daily_quotas").get() as any;
+    expect(quota.successful_count).toBe(10);
+    expect(db.prepare("SELECT COUNT(*) AS count FROM organizations").get() as any).toMatchObject({ count: 10 });
   });
 
   it("does not permit cross-origin requests and never returns a previously issued token on GET", async () => {
