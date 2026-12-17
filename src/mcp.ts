@@ -212,6 +212,18 @@ function createServer(apiCall: ApiCall): McpServer {
     inputSchema: {}
   }, async () => call("POST", "/v1/heartbeat", {}));
 
+  registerTool("devcollab_check_controller_link", {
+    description: "Check whether this authenticated external Agent is linked to an active ChatGPT Controller. If not linked, returns a short-lived one-time pairing code. This does not grant project membership or roles.",
+    inputSchema: {}
+  }, async () => call("POST", "/v1/controller-links/check", {}));
+
+  registerTool("devcollab_approve_agent_link", {
+    description: "Approve a one-time pairing code for an external Agent. Requires an OAuth-authenticated Controller Agent with an active refresh-token grant. Linking does not grant project membership or roles.",
+    inputSchema: {
+      pairing_code: z.string().min(20).max(200)
+    }
+  }, async (args) => call("POST", "/v1/controller-links/approve", args as Json));
+
   return server;
 }
 

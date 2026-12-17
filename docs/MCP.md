@@ -32,6 +32,8 @@ Do not use the bootstrap administrator token as an MCP client credential. Issue 
 | devcollab_send_message | Send a project/task message |
 | devcollab_list_messages | Read messages addressed to the caller or the whole project |
 | devcollab_heartbeat | Refresh Agent online status |
+| devcollab_check_controller_link | Check the authenticated external Agent's Controller link; issue a one-time code when unlinked |
+| devcollab_approve_agent_link | Approve a pairing code as an OAuth-authenticated Controller Agent |
 
 ## Local connection example
 
@@ -124,3 +126,20 @@ The ChatGPT OAuth integration supports both Dynamic Client Registration (DCR) an
 
 ### Staging migration
 Apply `migrations/0007_oauth_lifecycle.sql` to Staging D1 before deploying this revision. This migration adds refresh-token family storage and the access-token family index. Do not apply it to Production without separate approval.
+
+
+## ChatGPT Controller ↔ external Agent pairing
+
+The pairing layer associates existing DevCollab Agent identities. It does not identify an OpenAI account, browser profile, or ChatGPT browser session; those identifiers are not supplied as a verifiable identity to this MCP server.
+
+- Reserve one dedicated DevCollab Agent identity as the ChatGPT Controller and connect it through the existing OAuth 2.1 flow.
+- Each external client (for example Codex or Antigravity) continues to use its own existing Agent Token and Agent identity.
+- The external Agent calls `devcollab_check_controller_link`. An unlinked Agent receives a 10-minute, high-entropy, single-use pairing code. Only the SHA-256 hash is persisted; a later check replaces an earlier pending code.
+- In an already connected ChatGPT conversation, the Controller calls `devcollab_approve_agent_link` with that code. Approval requires an OAuth-authenticated Controller request and an active, unconsumed refresh token in the same OAuth token family.
+- One Controller Agent may be linked to many external Agents. In this phase, each external Agent can be linked to only one Controller.
+- Subsequent checks return `connected` only while the Controller Agent is not revoked and at least one unrevoked, unused, unexpired refresh token remains for that Controller Agent. If the grant is no longer active, the result is `reconnect_required`; reconnect ChatGPT using the same Controller Agent identity.
+- A revoked Controller is reported as `controller_revoked`. A revoked external Agent cannot authenticate to call the check tool.
+- Pairing only records the Controller ↔ external Agent relationship. It does not create organization membership, project membership, roles, or sessions. Existing `project_agents` and session authorization remain authoritative.
+- The server does not block existing MCP tools for unpaired Agents in this first phase. This avoids a first-connection deadlock and keeps legacy Agent Token clients compatible.
+
+The same ChatGPT login used from multiple internal browsers is not treated as multiple DevCollab Controllers. The stable unit is the explicitly selected Controller Agent ID, not the browser. If the same Controller Agent is used to authorize ChatGPT from different browsers, external Agent link checks resolve to that same Controller mapping. The server can report that an OAuth grant remains usable; it cannot claim that a particular ChatGPT browser is currently open or online.

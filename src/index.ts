@@ -2,6 +2,7 @@ import { connectHubResponse } from "./connect-hub";
 import { createAgentMcpHandler } from "./mcp";
 import { handleAdminDashboard } from "./admin-dashboard";
 import { authenticateOAuthToken, handleOAuth } from "./oauth";
+import { handleControllerLinkRequest } from "./controller-links";
 import { canManageProject, clampLeaseSeconds, isGitCommitSha, isGitHubCommitUrl } from "./domain";
 export interface Env {
   DB: D1Database;
@@ -83,9 +84,10 @@ async function handle(request: Request, env: Env): Promise<Response> {
       await env.DB.prepare("SELECT 1").first();
       await env.DB.prepare("SELECT COUNT(*) AS count FROM oauth_access_tokens").first();
       await env.DB.prepare("SELECT COUNT(*) AS count FROM oauth_refresh_tokens").first();
-      return json({ ok: true, ready: true, checks: { worker: "ok", d1: "ok", oauth_schema: "ok" }, environment: env.ENVIRONMENT ?? "unknown" });
+      await env.DB.prepare("SELECT COUNT(*) AS count FROM agent_controller_links").first();
+      return json({ ok: true, ready: true, checks: { worker: "ok", d1: "ok", oauth_schema: "ok", controller_links: "ok" }, environment: env.ENVIRONMENT ?? "unknown" });
     } catch {
-      return json({ ok: false, ready: false, checks: { worker: "ok", d1: "error_or_migration_pending", oauth_schema: "error_or_migration_pending" } }, 503);
+      return json({ ok: false, ready: false, checks: { worker: "ok", d1: "error_or_migration_pending", oauth_schema: "error_or_migration_pending", controller_links: "error_or_migration_pending" } }, 503);
     }
   }
 
@@ -126,6 +128,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
 
   const actor = await authenticate(request, env);
   if (!actor) return json({ error: "UNAUTHORIZED" }, 401);
+  const controllerLinkResponse = await handleControllerLinkRequest(request, env, actor);
+  if (controllerLinkResponse) return controllerLinkResponse;
   const org = actor.organization_id;
   if (request.method === "GET" && url.pathname === "/v1/connection/health") {
     const currentNow = now();
