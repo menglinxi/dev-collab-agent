@@ -87,7 +87,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
       await env.DB.prepare("SELECT COUNT(*) AS count FROM agent_controller_links").first();
       return json({ ok: true, ready: true, checks: { worker: "ok", d1: "ok", oauth_schema: "ok", controller_links: "ok" }, environment: env.ENVIRONMENT ?? "unknown" });
     } catch {
-      return json({ ok: false, ready: false, checks: { worker: "ok", d1: "error_or_migration_pending", oauth_schema: "error_or_migration_pending" } }, 503);
+      return json({ ok: false, ready: false, checks: { worker: "ok", d1: "error_or_migration_pending", oauth_schema: "error_or_migration_pending", controller_links: "error_or_migration_pending" } }, 503);
     }
   }
 
