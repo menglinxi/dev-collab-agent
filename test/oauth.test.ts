@@ -227,4 +227,60 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     });
     expect(antiMcp.status).toBe(200);
   });
+
+  it("accepts Codex-style loopback DCR redirect_uris and rejects unsafe redirect_uris", async () => {
+    const sqlite = new DatabaseSync(":memory:");
+    for (const f of ["0001_init.sql", "0002_task_delivery_evidence.sql", "0003_agent_retry_policy.sql", "0004_agent_sessions.sql", "0005_session_handoffs.sql", "0006_oauth21.sql", "0007_oauth_lifecycle.sql"]) {
+      sqlite.exec(readFileSync(resolve("migrations", f), "utf8"));
+    }
+    const env: Env = { DB: createD1(sqlite), BOOTSTRAP_ADMIN_TOKEN: "boot-secret", ENVIRONMENT: "test" };
+    const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+    const call = (path: string, init?: RequestInit) => worker.fetch(new Request(`https://devcol.test${path}`, init), env, ctx);
+
+    for (const redirectUri of [
+      "http://127.0.0.1:1455/callback",
+      "http://127.0.0.1:54321/callback/session-123",
+      "http://localhost:43210/callback",
+      "http://[::1]:8765/oauth/callback",
+    ]) {
+      const res = await call("/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          client_name: "Codex",
+          redirect_uris: [redirectUri],
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+          token_endpoint_auth_method: "none",
+          scope: "devcollab offline_access",
+        }),
+      });
+      expect(res.status).toBe(201);
+      const data = await res.json() as any;
+      expect(data.client_id).toMatch(/^dca_client_/);
+      expect(data.redirect_uris).toEqual([redirectUri]);
+      expect(data.token_endpoint_auth_method).toBe("none");
+    }
+
+    for (const badRedirect of [
+      "https://evil.example.com/callback",
+      "http://evil.example.com/callback",
+      "https://chatgpt.com.evil.com/callback",
+      "http://127.0.0.1:1455/callback#frag",
+      "http://user:pass@127.0.0.1:1455/callback",
+      "javascript:alert(1)",
+    ]) {
+      const res = await call("/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          client_name: "BadClient",
+          redirect_uris: [badRedirect],
+          token_endpoint_auth_method: "none",
+        }),
+      });
+      expect(res.status).toBe(400);
+      expect((await res.json() as any).error).toBe("invalid_client_metadata");
+    }
+  });
 });

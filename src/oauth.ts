@@ -9,20 +9,35 @@ async function hash(s: string) { const d = await crypto.subtle.digest("SHA-256",
 const random = (n=32) => { const b=new Uint8Array(n); crypto.getRandomValues(b); return b64url(b); };
 const esc = (s:string) => s.replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]!));
 const base = (request:Request) => new URL(request.url).origin;
-const allowedRedirect = (u:string) => { try { const x=new URL(u); return x.protocol==="https:" && (x.hostname==="chatgpt.com" || x.hostname.endsWith(".chatgpt.com")); } catch { return false; } };
+const allowedRedirect = (u: string) => {
+ try {
+  const x = new URL(u);
+  if (x.username || x.password || x.hash) return false;
+  const host = x.hostname.toLowerCase();
+  if (x.protocol === "https:") return host === "chatgpt.com" || host.endsWith(".chatgpt.com");
+  if (x.protocol === "http:") return host === "127.0.0.1" || host === "localhost" || host === "[::1]";
+  return false;
+ } catch { return false; }
+};
 
 export async function handleOAuth(request:Request, env:Env):Promise<Response|null> {
  const url=new URL(request.url), origin=base(request), path=url.pathname;
  if(request.method==="GET" && path==="/.well-known/oauth-protected-resource") return json({resource:origin+"/mcp",authorization_servers:[origin],scopes_supported:["devcollab"],bearer_methods_supported:["header"]});
  if(request.method==="GET" && path==="/.well-known/oauth-authorization-server") return json({issuer:origin,authorization_endpoint:origin+"/authorize",token_endpoint:origin+"/token",registration_endpoint:origin+"/register",response_types_supported:["code"],grant_types_supported:["authorization_code","refresh_token"],code_challenge_methods_supported:["S256"],token_endpoint_auth_methods_supported:["none"],scopes_supported:["devcollab","offline_access"],client_id_metadata_document_supported:true,revocation_endpoint:origin+"/revoke"});
  if(request.method==="POST" && path==="/register") {
-  const data=await request.json().catch(()=>({})) as {client_name?:string;redirect_uris?:string[];token_endpoint_auth_method?:string};
-  if(data.token_endpoint_auth_method && data.token_endpoint_auth_method!=="none") return json({error:"invalid_client_metadata"},400);
-  const redirects=Array.isArray(data.redirect_uris)?data.redirect_uris.filter(x=>typeof x==="string"&&allowedRedirect(x)):[];
-  if(!redirects.length || redirects.length!==data.redirect_uris?.length) return json({error:"invalid_client_metadata"},400);
+  const raw = await request.json().catch(() => null);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return json({error:"invalid_client_metadata",error_description:"Request body must be a JSON object."},400);
+  const data = raw as {client_name?:unknown;redirect_uris?:unknown;token_endpoint_auth_method?:unknown;grant_types?:unknown;response_types?:unknown;scope?:unknown};
+  if(data.token_endpoint_auth_method !== undefined && data.token_endpoint_auth_method!=="none") return json({error:"invalid_client_metadata",error_description:"Only token_endpoint_auth_method=none is supported."},400);
+  if(data.grant_types !== undefined && (!Array.isArray(data.grant_types) || !data.grant_types.length || data.grant_types.some(g=>g!=="authorization_code"&&g!=="refresh_token"))) return json({error:"invalid_client_metadata",error_description:"Unsupported grant_types; allowed: authorization_code, refresh_token."},400);
+  if(data.response_types !== undefined && (!Array.isArray(data.response_types) || !data.response_types.length || data.response_types.some(r=>r!=="code"))) return json({error:"invalid_client_metadata",error_description:"Unsupported response_types; allowed: code."},400);
+  if(data.scope !== undefined && typeof data.scope !== "string") return json({error:"invalid_client_metadata",error_description:"scope must be a string."},400);
+  const redirects=Array.isArray(data.redirect_uris)?data.redirect_uris.filter((x):x is string=>typeof x==="string"&&allowedRedirect(x)):[];
+  if(!redirects.length || !Array.isArray(data.redirect_uris) || redirects.length!==data.redirect_uris.length) return json({error:"invalid_client_metadata",error_description:"redirect_uris must be a non-empty array of https://*.chatgpt.com or http://127.0.0.1|localhost|[::1] loopback URIs."},400);
+  const clientName=typeof data.client_name==="string"&&data.client_name.trim()?data.client_name.trim().slice(0,120):"MCP client";
   const clientId="dca_client_"+random(18);
-  await env.DB.prepare("INSERT INTO oauth_clients(client_id,client_name,redirect_uris_json) VALUES(?,?,?)").bind(clientId,typeof data.client_name==="string"?data.client_name.slice(0,120):"MCP client",JSON.stringify(redirects)).run();
-  return json({client_id:clientId,client_name:typeof data.client_name==="string"?data.client_name:"MCP client",redirect_uris:redirects,token_endpoint_auth_method:"none"}, 201);
+  await env.DB.prepare("INSERT INTO oauth_clients(client_id,client_name,redirect_uris_json) VALUES(?,?,?)").bind(clientId,clientName,JSON.stringify(redirects)).run();
+  return json({client_id:clientId,client_name:clientName,redirect_uris:redirects,token_endpoint_auth_method:"none",grant_types:Array.isArray(data.grant_types)?data.grant_types:["authorization_code","refresh_token"],response_types:Array.isArray(data.response_types)?data.response_types:["code"]}, 201);
  }
  if(path==="/authorize" && request.method==="GET") {
   const p=url.searchParams, clientId=p.get("client_id")||"", redirect=p.get("redirect_uri")||"", state=p.get("state")||"", challenge=p.get("code_challenge")||"", scope=p.get("scope")||"devcollab", method=p.get("code_challenge_method")||"", resource=p.get("resource")||origin+"/mcp";
