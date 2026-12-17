@@ -146,6 +146,7 @@ describe("per-conversation Controller Session routing", () => {
       project_id: project.data.id,
       task_key: "A-001",
       title: "Only conversation A owns this task",
+      priority: 1,
       assigned_agent_id: executor.data.id,
       workstream_id: "stream-A",
     });
@@ -154,6 +155,7 @@ describe("per-conversation Controller Session routing", () => {
       project_id: project.data.id,
       task_key: "B-001",
       title: "Only conversation B owns this task",
+      priority: 5,
       assigned_agent_id: executor.data.id,
       workstream_id: "stream-B",
     });
