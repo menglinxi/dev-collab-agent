@@ -92,7 +92,7 @@ export async function handleOAuth(request:Request, env:Env):Promise<Response|nul
   const consumed=await env.DB.prepare("UPDATE oauth_authorization_codes SET used_at=? WHERE code_hash=? AND used_at IS NULL").bind(new Date().toISOString(),await hash(code)).run();
   if(!consumed.meta.changes) return json({error:"invalid_grant"},400);
   const access=random(40),refresh=random(48),family=random(24),expiresAt=new Date(Date.now()+3600000).toISOString(),refreshExpires=new Date(Date.now()+30*86400000).toISOString();
-  await env.DB.batch([env.DB.prepare("INSERT INTO oauth_access_tokens(token_hash,client_id,agent_id,resource,scope,expires_at,family_id) VALUES(?,?,?,?,?,?,?)").bind(await hash(access),clientId,row.agent_id,resource,row.scope,expiresAt,family),env.DB.prepare("INSERT INTO oauth_refresh_tokens(token_hash,family_id,client_id,agent_id,resource,scope,expires_at) VALUES(?,?,?,?,?,?,?)").bind(await hash(refresh),family,clientId,row.agent_id,resource,"devcollab",refreshExpires)]);
+  await env.DB.batch([env.DB.prepare("INSERT INTO oauth_access_tokens(token_hash,client_id,agent_id,resource,scope,expires_at,family_id) VALUES(?,?,?,?,?,?,?)").bind(await hash(access),clientId,row.agent_id,resource,row.scope,expiresAt,family),env.DB.prepare("INSERT INTO oauth_refresh_tokens(token_hash,family_id,client_id,agent_id,resource,scope,expires_at) VALUES(?,?,?,?,?,?,?)").bind(await hash(refresh),family,clientId,row.agent_id,resource,row.scope,refreshExpires)]);
   return json({access_token:access,token_type:"Bearer",expires_in:3600,refresh_token:refresh,refresh_token_expires_in:2592000,scope:row.scope});
  }
  if(request.method==="POST" && path==="/revoke") {

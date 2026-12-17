@@ -1,12 +1,12 @@
 -- OAuth 2.1 authorization-code + PKCE support for ChatGPT MCP clients.
-CREATE TABLE oauth_clients (
+CREATE TABLE IF NOT EXISTS oauth_clients (
   client_id TEXT PRIMARY KEY,
   client_name TEXT NOT NULL,
   redirect_uris_json TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
-CREATE TABLE oauth_authorization_codes (
+CREATE TABLE IF NOT EXISTS oauth_authorization_codes (
   code_hash TEXT PRIMARY KEY,
   client_id TEXT NOT NULL REFERENCES oauth_clients(client_id),
   agent_id TEXT NOT NULL REFERENCES agents(id),
@@ -18,7 +18,7 @@ CREATE TABLE oauth_authorization_codes (
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
-CREATE TABLE oauth_access_tokens (
+CREATE TABLE IF NOT EXISTS oauth_access_tokens (
   token_hash TEXT PRIMARY KEY,
   client_id TEXT NOT NULL REFERENCES oauth_clients(client_id),
   agent_id TEXT NOT NULL REFERENCES agents(id),
@@ -29,8 +29,8 @@ CREATE TABLE oauth_access_tokens (
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
-CREATE INDEX idx_oauth_codes_expiry ON oauth_authorization_codes(expires_at);
-CREATE INDEX idx_oauth_tokens_agent ON oauth_access_tokens(agent_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_oauth_codes_expiry ON oauth_authorization_codes(expires_at);
+CREATE INDEX IF NOT EXISTS idx_oauth_tokens_agent ON oauth_access_tokens(agent_id, expires_at);
 
 
 -- OAuth refresh-token rotation and replay detection.
