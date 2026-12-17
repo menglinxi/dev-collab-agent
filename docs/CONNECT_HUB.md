@@ -1,30 +1,27 @@
 # DevCollab Connect Hub
 
-The public homepage at `/` provides client-specific setup guidance for MCP-capable agents.
+The public homepage at `/` provides executable multi-client onboarding guidance for MCP-capable agents.
 
 ## Shared endpoint
 
 - MCP: `https://devcol.pavoflow.ai/mcp`
 - Transport: MCP Streamable HTTP
-- Health: `GET /health`
+- Health: `GET /health` and `GET /health/ready`
+- Admin Console: `GET /admin`
 
-## Client guidance
+## Client guidance (8 clients)
 
-The page provides copyable snippets/instructions for:
-- OpenAI Codex (TOML remote server entry; complete login using the Codex-supported OAuth command/flow).
-- Claude Code (HTTP transport via `claude mcp add`).
-- VS Code / GitHub Copilot (`.vscode/mcp.json` HTTP server entry).
-- Cursor (remote HTTP MCP server entry).
-- Antigravity (existing dedicated Agent Token connection; token must remain in its secure local configuration).
-- Generic MCP clients (Streamable HTTP).
-
-## Important compatibility boundary
-
-Listing a client means its MCP transport/configuration path is documented, not that every client/version OAuth callback has been certified. OAuth 2.1 interoperability must be verified independently for each client. The public page deliberately does not issue credentials, embed secrets, or promise unattended authorization. Client configuration changes and browser consent remain user-controlled.
+1. **ChatGPT**: OAuth 2.1 (`PKCE + DCR`) via ChatGPT Custom MCP Connector (`/oauth/authorize` using dedicated ChatGPT Agent Token).
+2. **OpenAI Codex**: `~/.codex/config.toml` (`[mcp_servers.devcollab]`, `bearer_token_env_var = "DEVCOLLAB_AGENT_TOKEN"` or supported OAuth login).
+3. **Claude Code**: `claude mcp add --transport http devcollab https://devcol.pavoflow.ai/mcp` (OAuth or `Authorization: Bearer ${DEVCOLLAB_AGENT_TOKEN}`).
+4. **VS Code**: `.vscode/mcp.json` (`type: "http"`, `${input:devcollab_token}`).
+5. **GitHub Copilot**: VS Code Copilot Agent Mode reusing `.vscode/mcp.json` (`type: "http"`, `${input:devcollab_token}`).
+6. **Cursor**: `~/.cursor/mcp.json` (`url: "https://devcol.pavoflow.ai/mcp"`, `Authorization: Bearer <CURSOR_AGENT_TOKEN>`).
+7. **Antigravity**: Dedicated Antigravity Agent Token in `mcp_config.json` + per-task `devcollab_create_session`.
+8. **Other MCP clients (Generic MCP)**: Streamable HTTP with OAuth 2.1 discovery or `Authorization: Bearer <AGENT_TOKEN>`.
 
 ## Security
 
 - Never use `BOOTSTRAP_ADMIN_TOKEN` as an Agent credential.
-- Never share Agent Tokens between clients.
-- Never paste credentials into chat, source code, project config committed to Git, screenshots, or logs.
-- Use OAuth where supported; otherwise use a dedicated Agent Token stored only in the client's secure secret mechanism.
+- Never share Agent Tokens between clients or commit real tokens into Git.
+- All examples on `/` use placeholder values only.
