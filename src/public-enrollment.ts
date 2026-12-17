@@ -120,7 +120,9 @@ export async function handlePublicSelfEnrollmentRequest(request: Request, env: E
   try {
     const rawBody = await request.text();
     if (rawBody.length > 8192) return json({ error: "REQUEST_TOO_LARGE" }, 413);
-    payload = JSON.parse(rawBody) as JsonBody;
+    const parsed: unknown = JSON.parse(rawBody);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return json({ error: "INVALID_JSON" }, 400);
+    payload = parsed as JsonBody;
   } catch {
     return json({ error: "INVALID_JSON" }, 400);
   }
