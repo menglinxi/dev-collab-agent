@@ -12,7 +12,7 @@ h1{font-size:clamp(34px,6vw,58px);line-height:1.06;letter-spacing:-.04em;margin:
 .lead{color:var(--muted);font-size:16px;max-width:740px}
 .endpoint{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:#111a2e;border:1px solid var(--line);border-radius:14px;padding:15px 18px;margin-top:22px}
 .endpoint code{font-size:15px;color:#fff;overflow-wrap:anywhere;flex:1}
-.btn{border:1px solid #435577;background:#1d2b48;color:#fff;border-radius:10px;padding:8px 14px;font-weight:650;cursor:pointer;font-size:13px}.btn:hover{border-color:var(--cyan)}.btn.primary{background:linear-gradient(100deg,#0e7490,#6d45c5);border:0}
+.btn{border:1px solid #435577;background:#1d2b48;color:#fff;border-radius:10px;padding:8px 14px;font-weight:650;cursor:pointer;font-size:13px}.btn:hover{border-color:var(--cyan)}.btn:disabled{opacity:.55;cursor:not-allowed;filter:saturate(.45)}.btn.primary{background:linear-gradient(100deg,#0e7490,#6d45c5);border:0}
 .section{margin-top:36px}.section h2{font-size:22px;margin:0 0 8px}.muted{color:var(--muted)}
 .toc{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}.toc a{background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:6px 12px;font-size:12px;color:#dbeafe}
 .compare{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:14px}
@@ -76,7 +76,7 @@ h1{font-size:clamp(34px,6vw,58px);line-height:1.06;letter-spacing:-.04em;margin:
         <label>Agent 名称（可选）<input class="enroll-input" id="public-agent-name" maxlength="80" placeholder="例如：My-Codex-Agent" autocomplete="off"></label>
         <div><div style="margin-bottom:7px">安全验证</div><div id="public-turnstile" data-sitekey="__TURNSTILE_SITE_KEY__"></div><div class="enroll-note" id="turnstile-status">完成 Cloudflare 安全验证后即可获取接入码。</div></div>
       </div>
-      <div class="prompt-actions"><button class="btn primary" id="public-enroll-submit" type="submit" disabled>创建独立身份并获取接入码</button><span class="copy-toast" id="public-enroll-status" role="status" aria-live="polite"></span></div>
+      <div class="prompt-actions"><button class="btn primary" id="public-enroll-submit" type="submit">创建独立身份并获取接入码</button><span class="copy-toast" id="public-enroll-status" role="status" aria-live="polite"></span></div>
     </form>
     <div class="enroll-note" style="margin-top:12px">每个 IP 每个 UTC 自然日最多成功签发 10 次。Token 仅展示一次，请立即复制并安全保存；关闭结果后无法找回，遗失需重新申请新身份。</div>
     <div class="enroll-result" id="public-enroll-result" hidden><h3 style="margin:0;color:#8cf0c7">接入码已生成</h3><p class="enroll-note">请立即复制。此 Token 不会再次显示，也不会保存在浏览器本地存储中。</p><strong>DEVCOLLAB_AGENT_TOKEN</strong><code class="enroll-token" id="public-issued-token"></code><div class="prompt-actions"><button class="btn primary" id="public-copy-token" type="button">复制 Token</button><button class="btn" id="public-close-token" type="button">我已保存，关闭</button></div><p class="enroll-note" id="public-agent-details"></p><pre class="code" id="public-agent-config">MCP URL: https://devcol.pavoflow.ai/mcp
@@ -404,18 +404,18 @@ function setEnrollStatus(message){enrollStatus.textContent=message;}
 function clearIssuedToken(){issuedToken="";tokenNode.textContent="";enrollResult.hidden=true;}
 function onTurnstileReady(){
  const sitekey=turnstileNode.dataset.sitekey||"";
- if(!sitekey||!window.turnstile){document.getElementById("turnstile-status").textContent="安全验证尚未配置，暂时无法签发接入码。";return;}
- turnstileWidget=window.turnstile.render(turnstileNode,{sitekey,action:"devcollab_enroll",callback:(token)=>{turnstileToken=token;enrollSubmit.disabled=false;document.getElementById("turnstile-status").textContent="安全验证已通过。"},"expired-callback":()=>{turnstileToken="";enrollSubmit.disabled=true;document.getElementById("turnstile-status").textContent="验证已过期，请重新验证。"},"error-callback":()=>{turnstileToken="";enrollSubmit.disabled=true;document.getElementById("turnstile-status").textContent="验证暂不可用，请刷新后重试。"}});
+ if(!sitekey){document.getElementById("turnstile-status").textContent="安全验证未配置（缺少 Turnstile Site Key），请联系管理员。";return;}if(!window.turnstile){document.getElementById("turnstile-status").textContent="安全验证组件加载失败，请检查网络或刷新页面。";return;}
+ turnstileWidget=window.turnstile.render(turnstileNode,{sitekey,action:"devcollab_enroll",callback:(token)=>{turnstileToken=token;document.getElementById("turnstile-status").textContent="安全验证已通过。"},"expired-callback":()=>{turnstileToken="";document.getElementById("turnstile-status").textContent="验证已过期，请重新验证。"},"error-callback":()=>{turnstileToken="";enrollSubmit.disabled=true;document.getElementById("turnstile-status").textContent="验证暂不可用，请刷新后重试。"}});
 }
 window.onloadTurnstileCallback=onTurnstileReady;
-enrollForm.addEventListener("submit",async(event)=>{event.preventDefault();if(!turnstileToken){setEnrollStatus("请先完成安全验证。");return;}enrollSubmit.disabled=true;setEnrollStatus("正在创建独立身份…");
+enrollForm.addEventListener("submit",async(event)=>{event.preventDefault();if(!turnstileToken){setEnrollStatus("尚未完成安全验证：请先完成下方 Cloudflare 验证；如果验证框未显示，请刷新页面或联系管理员检查 Turnstile 配置。");return;}setEnrollStatus("正在创建独立身份…");
  try{const response=await fetch("/api/public-enrollment",{method:"POST",credentials:"same-origin",cache:"no-store",headers:{"content-type":"application/json"},body:JSON.stringify({turnstile_token:turnstileToken,agent_name:document.getElementById("public-agent-name").value})});const data=await response.json();turnstileToken="";
   if(!response.ok)throw new Error(data.message||(data.error==="DAILY_ENROLLMENT_LIMIT_REACHED"?"本 IP 今日签发次数已达上限，请明天再试。":"签发失败，请重新验证后重试。"));
   issuedToken=data.token;tokenNode.textContent=issuedToken;tokenDetails.textContent="Organization: "+data.organization_name+" · Agent: "+data.agent_name+" · Agent ID: "+data.agent_id;enrollResult.hidden=false;enrollForm.hidden=true;setEnrollStatus("");enrollResult.scrollIntoView({behavior:"smooth",block:"center"});
- }catch(error){setEnrollStatus(error.message||"签发失败，请重试。");enrollSubmit.disabled=true;if(window.turnstile&&turnstileWidget!==null)window.turnstile.reset(turnstileWidget);}
+ }catch(error){setEnrollStatus(error.message||"签发失败，请重试。");if(window.turnstile&&turnstileWidget!==null)window.turnstile.reset(turnstileWidget);}
 });
 document.getElementById("public-copy-token").addEventListener("click",async()=>{if(!issuedToken)return;try{await navigator.clipboard.writeText(issuedToken);setEnrollStatus("Token 已复制，请安全保存。");}catch{setEnrollStatus("复制失败，请手动选择并复制 Token。");}});
-document.getElementById("public-close-token").addEventListener("click",()=>{clearIssuedToken();enrollForm.hidden=false;document.getElementById("public-agent-name").value="";if(window.turnstile&&turnstileWidget!==null)window.turnstile.reset(turnstileWidget);enrollSubmit.disabled=true;turnstileToken="";setEnrollStatus("已关闭 Token 展示。该 Token 无法再次查看。");});
+document.getElementById("public-close-token").addEventListener("click",()=>{clearIssuedToken();enrollForm.hidden=false;document.getElementById("public-agent-name").value="";if(window.turnstile&&turnstileWidget!==null)window.turnstile.reset(turnstileWidget);turnstileToken="";setEnrollStatus("已关闭 Token 展示。该 Token 无法再次查看。");});
 </script>
 <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback&render=explicit" async defer></script>
 </body></html>`;
