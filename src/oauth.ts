@@ -102,8 +102,9 @@ export async function handleOAuth(request:Request, env:Env):Promise<Response|nul
   return json({},200);
  }
  return null;
+}
 
 export async function authenticateOAuthToken(token:string,env:Env,resource:string):Promise<{id:string}|null>{
- const row=await env.DB.prepare("SELECT agent_id FROM oauth_access_tokens WHERE token_hash=? AND resource=? AND expires_at>? AND revoked_at IS NULL").bind(await hash(token),resource,new Date().toISOString()).first<{agent_id:string}>();
+ const row=await env.DB.prepare("SELECT agent_id FROM oauth_access_tokens WHERE token_hash=? AND resource=? AND expires_at>? AND revoked_at IS NULL AND scope=?").bind(await hash(token),resource,new Date().toISOString(),"devcollab").first<{agent_id:string}>();
  return row?{id:row.agent_id}:null;
 }
