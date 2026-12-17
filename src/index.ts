@@ -191,7 +191,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
         next_access_expiry: minExpiry(scoped.map((c) => c.next_access_expiry)),
         active_refresh_tokens: totalRefresh,
         next_refresh_expiry: minExpiry(scoped.map((c) => c.next_refresh_expiry)),
-        clients,
+        clients: scoped,
       },
       checked_at: currentNow,
     });

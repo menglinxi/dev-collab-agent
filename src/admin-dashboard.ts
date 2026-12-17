@@ -23,8 +23,9 @@ async function validCookie(request: Request, secret: string) {
 }
 function validSameOrigin(request: Request, url: URL): boolean {
   const origin = request.headers.get("origin");
-  if (origin && origin !== url.origin) return false;
   const fetchSite = request.headers.get("sec-fetch-site");
+  if (!origin && !fetchSite) return false;
+  if (origin && origin !== url.origin) return false;
   if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") return false;
   return true;
 }
@@ -104,7 +105,20 @@ export async function handleAdminDashboard(request: Request, env: Env): Promise<
       env.DB.prepare("SELECT id,task_key,title,status,priority,assigned_agent_id,claimed_by_agent_id,result_sha,commit_url,test_summary,last_error,updated_at FROM tasks WHERE project_id=? AND organization_id=? ORDER BY updated_at DESC LIMIT 200").bind(chosen,project.organization_id).all(),
       env.DB.prepare("SELECT m.id,m.body,m.created_at,m.sender_agent_id,m.recipient_agent_id,sa.name AS sender_name,sa.kind AS sender_kind,ra.name AS recipient_name FROM messages m LEFT JOIN agents sa ON sa.id=m.sender_agent_id LEFT JOIN agents ra ON ra.id=m.recipient_agent_id WHERE m.project_id=? AND m.organization_id=? ORDER BY m.created_at DESC LIMIT 300").bind(chosen,project.organization_id).all(),
       env.DB.prepare("SELECT s.id,s.agent_id,s.label,s.status,s.created_at,s.last_seen_at,s.closed_at,a.name AS agent_name FROM agent_sessions s JOIN agents a ON a.id=s.agent_id WHERE s.project_id=? AND s.organization_id=? ORDER BY s.last_seen_at DESC LIMIT 100").bind(chosen,project.organization_id).all(),
-      env.DB.prepare("SELECT client_id,client_name,redirect_uris_json,created_at FROM oauth_clients ORDER BY created_at DESC LIMIT 100").all<{client_id:string;client_name:string;redirect_uris_json:string;created_at:string}>(),
+      env.DB.prepare(`SELECT DISTINCT c.client_id,c.client_name,c.redirect_uris_json,c.created_at
+        FROM oauth_clients c
+        WHERE EXISTS (
+          SELECT 1 FROM oauth_access_tokens t
+          JOIN agents a ON a.id=t.agent_id
+          JOIN project_agents pa ON pa.agent_id=a.id
+          WHERE t.client_id=c.client_id AND pa.project_id=? AND a.organization_id=?
+        ) OR EXISTS (
+          SELECT 1 FROM oauth_refresh_tokens t
+          JOIN agents a ON a.id=t.agent_id
+          JOIN project_agents pa ON pa.agent_id=a.id
+          WHERE t.client_id=c.client_id AND pa.project_id=? AND a.organization_id=?
+        )
+        ORDER BY c.created_at DESC LIMIT 100`).bind(chosen,project.organization_id,chosen,project.organization_id).all<{client_id:string;client_name:string;redirect_uris_json:string;created_at:string}>(),
       env.DB.prepare("SELECT t.family_id,t.client_id,c.client_name,t.agent_id,a.name AS agent_name,t.resource,t.scope,t.created_at,t.expires_at,t.revoked_at FROM oauth_access_tokens t JOIN agents a ON a.id=t.agent_id JOIN project_agents pa ON pa.agent_id=a.id LEFT JOIN oauth_clients c ON c.client_id=t.client_id WHERE pa.project_id=? AND a.organization_id=? ORDER BY t.created_at DESC LIMIT 200").bind(chosen,project.organization_id).all<{family_id:string|null;client_id:string;client_name:string|null;agent_id:string;agent_name:string;resource:string;scope:string;created_at:string;expires_at:string;revoked_at:string|null}>().catch(() => ({ results: [] })),
       env.DB.prepare("SELECT t.family_id,t.client_id,c.client_name,t.agent_id,a.name AS agent_name,t.resource,t.scope,t.created_at,t.expires_at,t.used_at,t.revoked_at FROM oauth_refresh_tokens t JOIN agents a ON a.id=t.agent_id JOIN project_agents pa ON pa.agent_id=a.id LEFT JOIN oauth_clients c ON c.client_id=t.client_id WHERE pa.project_id=? AND a.organization_id=? ORDER BY t.created_at DESC LIMIT 200").bind(chosen,project.organization_id).all<{family_id:string|null;client_id:string;client_name:string|null;agent_id:string;agent_name:string;resource:string;scope:string;created_at:string;expires_at:string;used_at:string|null;revoked_at:string|null}>().catch(() => ({ results: [] })),
     ]);
@@ -216,34 +230,23 @@ export async function handleAdminDashboard(request: Request, env: Env): Promise<
   if (clientRevokeMatch && request.method === "POST") {
     const clientId = decodeURIComponent(clientRevokeMatch[1]);
     const data = await request.json().catch(() => ({})) as { project_id?: string | null };
-    const clientExists = await env.DB.prepare("SELECT client_id FROM oauth_clients WHERE client_id=?").bind(clientId).first<{client_id:string}>();
-    const tokenOrg = await env.DB.prepare("SELECT a.organization_id FROM oauth_access_tokens t JOIN agents a ON a.id=t.agent_id WHERE t.client_id=? UNION SELECT a.organization_id FROM oauth_refresh_tokens t JOIN agents a ON a.id=t.agent_id WHERE t.client_id=?").bind(clientId, clientId).all<{organization_id:string}>();
-    if (!clientExists && !tokenOrg.results.length) return json({ error: "OAUTH_CLIENT_NOT_FOUND" }, 404);
-    let scopedOrgId: string | null = null;
-    if (data.project_id) {
-      const proj = await env.DB.prepare("SELECT id,organization_id FROM projects WHERE id=?").bind(data.project_id).first<{id:string;organization_id:string}>();
-      if (!proj) return json({ error: "PROJECT_NOT_FOUND" }, 404);
-      scopedOrgId = proj.organization_id;
-    }
+    if (!data.project_id || typeof data.project_id !== "string") return json({ error: "PROJECT_ID_REQUIRED" }, 400);
+    const proj = await env.DB.prepare("SELECT id,organization_id FROM projects WHERE id=?").bind(data.project_id).first<{id:string;organization_id:string}>();
+    if (!proj) return json({ error: "PROJECT_NOT_FOUND" }, 404);
+    const clientInOrg = await env.DB.prepare(`SELECT 1 FROM oauth_access_tokens t JOIN agents a ON a.id=t.agent_id WHERE t.client_id=? AND a.organization_id=?
+      UNION SELECT 1 FROM oauth_refresh_tokens t JOIN agents a ON a.id=t.agent_id WHERE t.client_id=? AND a.organization_id=? LIMIT 1`).bind(clientId, proj.organization_id, clientId, proj.organization_id).first();
+    if (!clientInOrg) return json({ error: "OAUTH_CLIENT_NOT_FOUND_IN_ORG" }, 404);
     const stamp = new Date().toISOString();
-    const [accRes, refRes] = scopedOrgId
-      ? await env.DB.batch([
-          env.DB.prepare("UPDATE oauth_access_tokens SET revoked_at=? WHERE client_id=? AND revoked_at IS NULL AND agent_id IN (SELECT id FROM agents WHERE organization_id=?)").bind(stamp, clientId, scopedOrgId),
-          env.DB.prepare("UPDATE oauth_refresh_tokens SET revoked_at=? WHERE client_id=? AND revoked_at IS NULL AND agent_id IN (SELECT id FROM agents WHERE organization_id=?)").bind(stamp, clientId, scopedOrgId),
-        ])
-      : await env.DB.batch([
-          env.DB.prepare("UPDATE oauth_access_tokens SET revoked_at=? WHERE client_id=? AND revoked_at IS NULL").bind(stamp, clientId),
-          env.DB.prepare("UPDATE oauth_refresh_tokens SET revoked_at=? WHERE client_id=? AND revoked_at IS NULL").bind(stamp, clientId),
-        ]);
+    const [accRes, refRes] = await env.DB.batch([
+      env.DB.prepare("UPDATE oauth_access_tokens SET revoked_at=? WHERE client_id=? AND revoked_at IS NULL AND agent_id IN (SELECT id FROM agents WHERE organization_id=?)").bind(stamp, clientId, proj.organization_id),
+      env.DB.prepare("UPDATE oauth_refresh_tokens SET revoked_at=? WHERE client_id=? AND revoked_at IS NULL AND agent_id IN (SELECT id FROM agents WHERE organization_id=?)").bind(stamp, clientId, proj.organization_id),
+    ]);
     const revokedAccess = accRes.meta.changes ?? 0;
     const revokedRefresh = refRes.meta.changes ?? 0;
-    const auditOrgs = scopedOrgId ? [scopedOrgId] : tokenOrg.results.map((r) => r.organization_id);
-    for (const orgId of auditOrgs) {
-      const adminActor = await env.DB.prepare("SELECT id FROM agents WHERE organization_id=? AND kind='admin' ORDER BY created_at LIMIT 1").bind(orgId).first<{id:string}>();
-      await env.DB.prepare("INSERT INTO audit_events (id,organization_id,actor_type,actor_id,action,resource_type,resource_id,metadata_json) VALUES (?,?, 'admin',?,'admin.oauth_client_revoked','oauth_client',?,?)")
-        .bind(crypto.randomUUID(), orgId, adminActor?.id ?? clientId, clientId, JSON.stringify({ client_id: clientId, revoked_access_tokens: revokedAccess, revoked_refresh_tokens: revokedRefresh })).run();
-    }
-    return json({ ok: true, scope: "client", client_id: clientId, organization_id: scopedOrgId, revoked_access_tokens: revokedAccess, revoked_refresh_tokens: revokedRefresh, already_revoked: revokedAccess === 0 && revokedRefresh === 0 });
+    const adminActor = await env.DB.prepare("SELECT id FROM agents WHERE organization_id=? AND kind='admin' ORDER BY created_at LIMIT 1").bind(proj.organization_id).first<{id:string}>();
+    await env.DB.prepare("INSERT INTO audit_events (id,organization_id,actor_type,actor_id,action,resource_type,resource_id,metadata_json) VALUES (?,?, 'admin',?,'admin.oauth_client_revoked','oauth_client',?,?)")
+      .bind(crypto.randomUUID(), proj.organization_id, adminActor?.id ?? clientId, clientId, JSON.stringify({ client_id: clientId, organization_id: proj.organization_id, revoked_access_tokens: revokedAccess, revoked_refresh_tokens: revokedRefresh })).run();
+    return json({ ok: true, scope: "client", client_id: clientId, organization_id: proj.organization_id, revoked_access_tokens: revokedAccess, revoked_refresh_tokens: revokedRefresh, already_revoked: revokedAccess === 0 && revokedRefresh === 0 });
   }
   if (url.pathname === "/admin/api/messages" && request.method === "POST") {
     const data = await request.json().catch(() => ({})) as {project_id?:string;recipient_agent_id?:string|null;body?:string};

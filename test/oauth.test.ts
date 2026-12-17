@@ -358,7 +358,7 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     const codexA = await registerAndAuthorize("Codex CLI", "http://127.0.0.1:1455/callback");
     const codexB = await registerAndAuthorize("Codex CLI 2", "http://localhost:43210/callback");
 
-    // 1. OAuth auth context & per-client connection health grouping
+    // 1. OAuth auth context & per-client connection health grouping (OAuth token only sees its own client; agent_token sees all clients for that agent)
     const healthCodex = await call("/v1/connection/health", { headers: { authorization: `Bearer ${codexA.tok.access_token}` } });
     expect(healthCodex.status).toBe(200);
     const healthData = await healthCodex.json() as any;
@@ -367,7 +367,15 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     expect(healthData.auth.client_name).toBe("Codex CLI");
     expect(healthData.oauth.scope).toBe("client");
     expect(healthData.oauth.client_id).toBe(codexA.client.client_id);
-    expect(healthData.oauth.clients.length).toBe(3);
+    expect(healthData.oauth.clients).toHaveLength(1);
+    expect(healthData.oauth.clients[0].client_id).toBe(codexA.client.client_id);
+
+    const healthAgent = await call("/v1/connection/health", { headers: { authorization: `Bearer ${agent.token}` } });
+    expect(healthAgent.status).toBe(200);
+    const healthAgentData = await healthAgent.json() as any;
+    expect(healthAgentData.auth.type).toBe("agent_token");
+    expect(healthAgentData.oauth.scope).toBe("agent");
+    expect(healthAgentData.oauth.clients).toHaveLength(3);
 
     // 2. Dual-path /revoke: revoking access_token revokes paired refresh_token in same family without affecting other clients
     const revokeViaAccess = await call("/revoke", {
@@ -413,7 +421,64 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     });
     expect(chatgptMcp.status).toBe(200);
 
-    // 3. Admin API auth, sensitive-field redaction, CSRF Origin check & independent client/family revocation
+    // 2b. Dual-path /revoke via refresh_token on an independent family
+    const codexCRefreshTarget = await registerAndAuthorize("Codex Refresh Revoke", "http://127.0.0.1:45555/callback");
+    const revokeViaRefresh = await call("/revoke", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: codexCRefreshTarget.tok.refresh_token }).toString(),
+    });
+    expect(revokeViaRefresh.status).toBe(200);
+    const codexCMcp = await call("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${codexCRefreshTarget.tok.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 101, method: "tools/list" }),
+    });
+    expect(codexCMcp.status).toBe(401);
+    const codexCRefresh = await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: codexCRefreshTarget.tok.refresh_token, client_id: codexCRefreshTarget.client.client_id }).toString(),
+    });
+    expect(codexCRefresh.status).toBe(400);
+
+    // 2c. Second org/project isolation setup
+    const orgB = await adminCall("/v1/organizations", { method: "POST", body: JSON.stringify({ name: "Org B", slug: "org-b" }) });
+    const agentB = await adminCall("/v1/agents", { method: "POST", body: JSON.stringify({ organization_id: orgB.id, name: "AgentB", kind: "external" }) });
+    const projBRes = await call("/v1/projects", {
+      method: "POST",
+      headers: { authorization: `Bearer ${agentB.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ project_key: "P-OB", name: "OrgBProject" }),
+    });
+    const projectB = await projBRes.json() as any;
+    const dcrB = await call("/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ client_name: "OrgB Secret Client", redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"], token_endpoint_auth_method: "none" }),
+    });
+    const clientB = await dcrB.json() as any;
+    const verifierB = "orgB_verifier_".padEnd(48, "y");
+    const challengeB = createHash("sha256").update(verifierB).digest("base64url");
+    const authBPost = await call("/authorize", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: clientB.client_id,
+        redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+        state: "stB",
+        code_challenge: challengeB,
+        resource: "https://devcol.test/mcp",
+        agent_token: agentB.token,
+      }).toString(),
+    });
+    const codeB = decodeURIComponent((await authBPost.text()).match(/code=([^&"]+)/)![1]);
+    const tokB = await (await call("/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "authorization_code", code: codeB, client_id: clientB.client_id, redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect", code_verifier: verifierB }).toString(),
+    })).json() as any;
+
+    // 3. Admin API auth, tenant scoping, sensitive-field redaction, CSRF Origin/missing check & independent family/client revocation
     const unauthAdmin = await call("/admin/api/state");
     expect(unauthAdmin.status).toBe(401);
     const unauthRevoke = await call(`/admin/api/oauth/clients/${encodeURIComponent(codexB.client.client_id)}/revoke`, { method: "POST", body: "{}" });
@@ -434,11 +499,21 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     expect(stateText).not.toContain(chatgpt.tok.access_token);
     expect(stateText).not.toContain(chatgpt.tok.refresh_token);
     expect(stateText).not.toContain(agent.token);
+    expect(stateText).not.toContain(clientB.client_id);
+    expect(stateText).not.toContain("OrgB Secret Client");
     const stateJson = JSON.parse(stateText);
-    expect(stateJson.oauth_clients.length).toBeGreaterThanOrEqual(3);
-    expect(stateJson.oauth_grants.length).toBe(3);
+    expect(stateJson.oauth_clients).toHaveLength(4);
+    expect(stateJson.oauth_grants).toHaveLength(4);
 
-    // Cross-origin POST rejected
+    // Missing Origin and Sec-Fetch-Site rejected (403)
+    const missingOriginRes = await call(`/admin/api/oauth/clients/${encodeURIComponent(codexB.client.client_id)}/revoke`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({ project_id: project.id }),
+    });
+    expect(missingOriginRes.status).toBe(403);
+
+    // Cross-origin POST rejected (403)
     const csrfRes = await call(`/admin/api/oauth/clients/${encodeURIComponent(codexB.client.client_id)}/revoke`, {
       method: "POST",
       headers: { cookie, origin: "https://evil.example", "content-type": "application/json" },
@@ -446,8 +521,52 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     });
     expect(csrfRes.status).toBe(403);
 
-    // Independent client revocation for codexB does not affect chatgpt
-    const clientRevokeRes = await call(`/admin/api/oauth/clients/${encodeURIComponent(codexB.client.client_id)}/revoke`, {
+    // Client revoke without project_id rejected (400) & cross-org client rejected (404)
+    const missingProjectRevoke = await call(`/admin/api/oauth/clients/${encodeURIComponent(codexB.client.client_id)}/revoke`, {
+      method: "POST",
+      headers: { cookie, origin: "https://devcol.test", "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(missingProjectRevoke.status).toBe(400);
+    const crossOrgRevoke = await call(`/admin/api/oauth/clients/${encodeURIComponent(clientB.client_id)}/revoke`, {
+      method: "POST",
+      headers: { cookie, origin: "https://devcol.test", "content-type": "application/json" },
+      body: JSON.stringify({ project_id: project.id }),
+    });
+    expect(crossOrgRevoke.status).toBe(404);
+
+    // Independent family revocation via Admin API + repeat revocation idempotency
+    const codexBFamily = stateJson.oauth_grants.find((g: any) => g.client_id === codexB.client.client_id).family_id;
+    const famRevokeRes = await call(`/admin/api/oauth/families/${encodeURIComponent(codexBFamily)}/revoke`, {
+      method: "POST",
+      headers: { cookie, origin: "https://devcol.test", "content-type": "application/json" },
+      body: JSON.stringify({ project_id: project.id }),
+    });
+    expect(famRevokeRes.status).toBe(200);
+    const famRevokeJson = await famRevokeRes.json() as any;
+    expect(famRevokeJson.revoked_access_tokens).toBe(1);
+    expect(famRevokeJson.revoked_refresh_tokens).toBe(1);
+    expect(famRevokeJson.already_revoked).toBe(false);
+
+    const famRepeatRes = await call(`/admin/api/oauth/families/${encodeURIComponent(codexBFamily)}/revoke`, {
+      method: "POST",
+      headers: { cookie, origin: "https://devcol.test", "content-type": "application/json" },
+      body: JSON.stringify({ project_id: project.id }),
+    });
+    expect(famRepeatRes.status).toBe(200);
+    expect((await famRepeatRes.json() as any).already_revoked).toBe(true);
+
+    // codexB is revoked, while chatgpt & Org B clientB remain active
+    const codexBMcp = await call("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${codexB.tok.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 12, method: "tools/list" }),
+    });
+    expect(codexBMcp.status).toBe(401);
+
+    // Independent client revocation on a new client does not affect chatgpt or Org B
+    const codexD = await registerAndAuthorize("Codex Client Revoke", "http://127.0.0.1:46666/callback");
+    const clientRevokeRes = await call(`/admin/api/oauth/clients/${encodeURIComponent(codexD.client.client_id)}/revoke`, {
       method: "POST",
       headers: { cookie, origin: "https://devcol.test", "content-type": "application/json" },
       body: JSON.stringify({ project_id: project.id }),
@@ -457,12 +576,12 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
     expect(clientRevokeJson.revoked_access_tokens).toBe(1);
     expect(clientRevokeJson.revoked_refresh_tokens).toBe(1);
 
-    const codexBMcp = await call("/mcp", {
+    const codexDMcp = await call("/mcp", {
       method: "POST",
-      headers: { authorization: `Bearer ${codexB.tok.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 12, method: "tools/list" }),
+      headers: { authorization: `Bearer ${codexD.tok.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 120, method: "tools/list" }),
     });
-    expect(codexBMcp.status).toBe(401);
+    expect(codexDMcp.status).toBe(401);
 
     const chatgptStillOk = await call("/mcp", {
       method: "POST",
@@ -470,6 +589,14 @@ describe("OAuth 2.1 PKCE + DCR + MCP backward compatibility", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 13, method: "tools/list" }),
     });
     expect(chatgptStillOk.status).toBe(200);
+
+    const orgBStillOk = await call("/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${tokB.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 130, method: "tools/list" }),
+    });
+    expect(orgBStillOk.status).toBe(200);
+    expect((await (await call(`/admin/api/state?project_id=${encodeURIComponent(projectB.id)}`, { headers: { cookie } })).json() as any).oauth_clients).toHaveLength(1);
 
     // 4. Whole-agent revoke regression: revoking agent cuts off remaining chatgpt OAuth access too
     const wholeRevoke = await adminCall(`/v1/agents/${agent.id}/revoke`, { method: "POST", body: "{}" });
